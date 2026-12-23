@@ -1,8 +1,28 @@
 # NeonOps
 
-Design proposal for a Kubernetes operator that runs self-hosted Neon Postgres on a small cluster. Commit a database declaration to Git, supply credentials, and let the operator provision storage, compute and a stable SQL endpoint.
+Kubernetes operator that runs self-hosted Neon Postgres on a small cluster. Commit a database declaration to Git, supply credentials, and let the operator provision storage, compute and a stable SQL endpoint.
 
-**Design stage.** This repository contains a specification and architecture decisions. There is no installable operator or CRD yet.
+**Early stage.** Create, restart, logical backup and recovery after total loss are implemented in Go. Branches are not.
+
+## Use
+
+```sh
+kubectl apply -k "github.com/sphr2k/neonops/config?ref=<version>"
+```
+
+Then apply a [NeonCluster and a NeonDatabase](docs/spec.md#user-outcome). Applications read host and credentials from the Secret `<name>-connection`. After losing the cluster, follow [bootstrap intent](docs/spec.md#bootstrap-intent).
+
+The operator image is `ghcr.io/sphr2k/neonops`, for amd64 and arm64. Set its version and digest in both `image` and `OPERATOR_IMAGE` of the Deployment; the operator uses its own image to upload backups.
+
+## Develop
+
+`mise run check` runs unit tests and lint, `mise run generate` updates CRDs and RBAC, `mise run e2e` runs the release gate on kind. CI and tasks come from the operator scaffold in [sphr2k/ci](https://github.com/sphr2k/ci) and are updated with `copier update`. A merge to `main` that changes the product releases a version.
+
+## Why Neon?
+
+Bottomless PostgreSQL: object storage is the primary store, local disks are a cache. A database can outgrow the pageserver volume. PostgreSQL with S3 backups, such as CloudNativePG, still needs the full data directory on local disk.
+
+NeonOps serves one administrator on one cluster with one S3 provider and one PostgreSQL major version.
 
 ## What survives a cluster rebuild?
 
@@ -12,12 +32,12 @@ The first release targets one pageserver, one safekeeper and one writable comput
 
 ## Design documents
 
-- [Product and API specification](docs/spec.md) — proposed manifests, behavior and scope
+- [Product and API specification](docs/spec.md) — manifests, behavior and scope
 - [Architecture](docs/architecture.md) — components, ownership and reconciliation
 - [Recovery protocol](docs/recovery.md) — crash boundaries, fencing and cold attachment
 - [Acceptance tests](docs/acceptance.md) — evidence required before release
 
-## Proposed decisions
+## Decisions
 
 1. [Use a single storage pair and a remote registry](docs/adr/0001-storage.md)
 2. [Manage singleton Pods and PVCs directly](docs/adr/0002-workloads.md)

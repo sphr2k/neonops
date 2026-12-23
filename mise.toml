@@ -1,0 +1,38 @@
+[settings]
+lockfile = true
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"]
+task.run_auto_install = false
+
+[tools]
+go = "1.27.5"
+ko = "0.19.1"
+gotestsum = "1.13.0"
+golangci-lint = "2.15.0"
+"github:kubernetes-sigs/controller-tools" = "0.20.1"
+[tasks.test]
+run = "gotestsum -- -race -count=1 ./..."
+
+[tasks.lint]
+run = "golangci-lint run"
+
+[tasks.check]
+depends = ["test", "lint"]
+
+[tasks.build]
+run = "go build -trimpath -o bin/neonops ./cmd/neonops"
+[tasks.generate]
+description = "Update deepcopy code, CRDs and RBAC"
+run = [
+  "controller-gen object paths=./...",
+  "controller-gen crd paths=./... output:crd:dir=config/crd",
+  "controller-gen rbac:roleName=neonops paths=./... output:rbac:dir=config/rbac",
+]
+[tasks.image]
+description = "Build the image into the local Docker daemon as ko.local/neonops:dev"
+env = { KO_DOCKER_REPO = "ko.local/neonops" }
+run = "ko build --bare --sbom=none --platform=linux/$(go env GOARCH) --tags dev ./cmd/neonops"
+
+[tasks.e2e]
+description = "Acceptance on a disposable kind cluster"
+depends = ["image"]
+run = "hack/e2e.py"

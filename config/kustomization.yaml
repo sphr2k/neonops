@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - crd/neonops.sphr2k.io_neonclusters.yaml
+  - crd/neonops.sphr2k.io_neondatabases.yaml
+  - rbac/role.yaml
+  - manager/manager.yaml

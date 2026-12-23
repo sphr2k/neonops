@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Release gate on disposable kind clusters: create, ordinary restart, total loss.
+
+RustFS runs outside Kubernetes and is all that survives the loss. The pageserver
+volume is a 1 GiB filesystem, smaller than the database."""
+import json, os, subprocess, sys, tempfile, time
+
+NAME, S3, NET = "neonops-e2e", "neonops-e2e-s3", "kind"
+STORAGE, COMPUTE, OPERATOR = "neondatabase/neon:8464", "neondatabase/compute-node-v16:8464", os.environ.get("IMAGE", "ko.local/neonops:dev")
+TMP = tempfile.mkdtemp(prefix="neonops-e2e-")
+ENV = {**os.environ, "KUBECONFIG": f"{TMP}/kubeconfig"}
+T0 = time.time()
+
+
+def log(*a): print(f"[{time.time() - T0:6.0f}s]", *a, flush=True)
+
+
+def sh(*a, stdin=None, check=True):
+    r = subprocess.run(a, env=ENV, text=True, capture_output=True, input=stdin, timeout=600)
+    if check and r.returncode: raise RuntimeError(f"{' '.join(a)[:200]}\n{r.stdout[-500:]}{r.stderr[-1500:]}")
+    return r.stdout.strip()
+
+
+def k(*a, **kw): return sh("kubectl", "-n", "apps", *a, **kw)
+def apply(*objs): k("apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": objs}))
+def get(kind, name): return json.loads(k("get", kind, name, "-o", "json"))
+
+
+def ready(kind, name):
+    o = get(kind, name)
+    c = next((c for c in o.get("status", {}).get("conditions", []) if c["type"] == "Ready"), {})
+    return c.get("status") == "True" and c.get("observedGeneration") == o["metadata"]["generation"], c.get("reason"), c.get("message")
+
+
+def wait(what, f, secs=300):
+    end, last = time.time() + secs, None
+    while time.time() < end:
+        try:
+            last = f()
+            if last is True or isinstance(last, tuple) and last[0] is True: return
+        except RuntimeError as e: last = str(e)[-300:]
+        time.sleep(2)
+    raise TimeoutError(f"{what}: {last}")
+
+
+def reason(kind, name, want): wait(f"{name} {want}", lambda: (ready(kind, name)[1] == want, *ready(kind, name)), 180)
+
+
+def psql_cmd(db):
+    return ["kubectl", "-n", "apps", "exec", "-i", f"{db}-compute", "--", "env", "PGPASSWORD=s3cret-" + db, "psql", "-h", db, "-U", "app", "-d", db, "-qAtX", "-v", "ON_ERROR_STOP=1"]
+
+
+def sql(db, q): return sh(*psql_cmd(db), "-c", q)
+def lsn(s): a, b = s.split("/"); return (int(a, 16) << 32) + int(b, 16)
+def secret(name, **data): return {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name}, "stringData": data}
+
+
+def cluster(bootstrap):
+    return {"apiVersion": "neonops.sphr2k.io/v1alpha1", "kind": "NeonCluster", "metadata": {"name": "home"}, "spec": {
+        "clusterID": "home-e2e", "storage": {**location("home/")}, "bootstrap": bootstrap,
+        "volumes": {"pageserver": {"size": "1Gi", "storageClassName": "small"}, "safekeeper": {"size": "5Gi"}}}}
+
+
+def location(prefix): return {"endpoint": f"http://{s3_ip}:9000", "region": "auto", "bucket": "databases", "prefix": prefix, "credentialsSecretRef": "s3"}
+
+
+def database(name, **spec):
+    return {"apiVersion": "neonops.sphr2k.io/v1alpha1", "kind": "NeonDatabase", "metadata": {"name": name},
+            "spec": {"clusterRef": "home", "databaseID": name, "postgresVersion": 16, "authSecretRef": f"{name}-auth", **spec}}
+
+
+SECRETS = lambda: [secret("s3", accessKeyID="e2e", secretAccessKey="e2e-password"), *(secret(f"{d}-auth", username="app", password=f"s3cret-{d}") for d in ("inventory", "orders"))]
+CREATE = {"mode": "Create", "requestID": "initial-01"}
+
+
+def kubernetes():
+    sh("kind", "create", "cluster", "--name", NAME, "--wait", "120s")
+    node = f"{NAME}-control-plane"
+    sh("docker", "exec", node, "sh", "-c", "truncate -s 1G /cache.img && mkfs.ext4 -q /cache.img && mkdir -p /mnt/cache && mount -o loop /cache.img /mnt/cache && chmod 777 /mnt/cache")
+    for i in (STORAGE, COMPUTE, OPERATOR): sh("kind", "load", "docker-image", "--name", NAME, i)
+    sh("kubectl", "create", "namespace", "apps")
+    apply({"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": "small"}, "provisioner": "kubernetes.io/no-provisioner"},
+          {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "small"}, "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+           "storageClassName": "small", "hostPath": {"path": "/mnt/cache"}, "persistentVolumeReclaimPolicy": "Retain"}})
+    sh("kubectl", "apply", "-k", "config")
+    sh("kubectl", "-n", "neonops-system", "patch", "deploy", "neonops", "--type=json", "-p", json.dumps([{"op": "add", "path": "/spec/template/spec/containers/0/args",
+       "value": [f"--storage-image={STORAGE}", f"--compute-image={COMPUTE}", f"--operator-image={OPERATOR}"]}, {"op": "replace", "path": "/spec/template/spec/containers/0/image", "value": OPERATOR},
+       {"op": "replace", "path": "/spec/template/spec/containers/0/imagePullPolicy", "value": "IfNotPresent"}]))
+    sh("kubectl", "-n", "neonops-system", "rollout", "status", "deploy/neonops", "--timeout=120s")
+    log("Kubernetes and operator are up")
+
+
+def cleanup():
+    sh("kind", "delete", "cluster", "--name", NAME, check=False)
+    sh("docker", "rm", "-fv", S3, check=False)
+
+
+def s3(*a): return sh("curl", "-sS", "--aws-sigv4", "aws:amz:auto:s3", "-u", "e2e:e2e-password", *a)
+
+
+def diagnose():
+    for a in (["get", "neoncluster,neondatabase,pod,pvc", "-o", "wide"], ["describe", "neoncluster,neondatabase"], *(["logs", p, "--tail=25"] for p in ("home-pageserver", "home-safekeeper", "inventory-compute"))):
+        print(k(*a, check=False)[-5000:], flush=True)
+    print(sh("kubectl", "-n", "neonops-system", "logs", "deploy/neonops", "--tail=60", check=False)[-8000:])
+
+
+cleanup()
+try:
+    kubernetes()
+    sh("docker", "run", "-d", "--name", S3, "--network", NET, "--user", "root", "-p", "127.0.0.1:19000:9000", "-e", "RUSTFS_VOLUMES=/data", "-e", "RUSTFS_ADDRESS=0.0.0.0:9000",
+       "-e", "RUSTFS_ACCESS_KEY=e2e", "-e", "RUSTFS_SECRET_KEY=e2e-password", "-v", "/data", "rustfs/rustfs:1.1.0")
+    s3_ip = sh("docker", "inspect", S3, "--format", "{{.NetworkSettings.Networks.kind.IPAddress}}")
+    wait("bucket", lambda: "200" in s3("-X", "PUT", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:19000/databases"))
+
+    log("GATE 1: create, resources in reverse order")
+    apply(database("inventory"), database("orders")); time.sleep(5); apply(cluster(CREATE)); time.sleep(5); apply(*SECRETS())
+    for d in ("inventory", "orders"): wait(d, lambda: ready("neondatabase", d))
+    ids = {d: get("neondatabase", d)["status"]["timelineID"] for d in ("inventory", "orders")}
+    tenants = {d: get("neondatabase", d)["status"]["tenantID"] for d in ids}
+    for d in ids: sql(d, f"create table marker(v text); insert into marker values('{d}-1')")
+    apply(*SECRETS(), cluster(CREATE), database("inventory"), database("orders"))
+    log("  ok", ids)
+
+    log("GATE 2: ordinary restarts")
+    claims = k("get", "pvc", "-o", "jsonpath={.items[*].metadata.uid}")
+    for p in ("inventory-compute", "home-safekeeper", "home-pageserver"):
+        k("delete", "pod", p); time.sleep(3)
+        for o in (("neoncluster", "home"), ("neondatabase", "inventory"), ("neondatabase", "orders")): wait(f"{o} after {p}", lambda: ready(*o))
+        for d in ids: assert sql(d, "select v from marker") == f"{d}-1", (p, d)
+        log("  ok after deleting", p)
+    assert claims == k("get", "pvc", "-o", "jsonpath={.items[*].metadata.uid}")
+    assert ids == {d: get("neondatabase", d)["status"]["timelineID"] for d in ids} and get("neoncluster", "home")["status"]["epoch"] == 1
+
+    log("Delete and adopt a database")
+    k("delete", "neondatabase", "orders", "--timeout=120s"); apply(database("orders")); reason("neondatabase", "orders", "AdoptionRequired")
+    apply(database("orders", adoptExisting=True, backup={"schedule": "* * * * *", "storage": location("backups/")}))
+    wait("orders", lambda: ready("neondatabase", "orders")); assert sql("orders", "select v from marker") == "orders-1"
+    wait("logical backup", lambda: "backups/orders/" in s3("http://127.0.0.1:19000/databases?list-type=2&prefix=backups%2F"), 240)
+    apply(database("orders", adoptExisting=True)); log("  ok, and a scheduled dump was uploaded")
+
+    log("Load more data than the pageserver volume holds")
+    for i in range(16): sql("inventory", f"{'create table big as' if i == 0 else 'insert into big'} select g + {i}*200000 as id, (select string_agg(md5(random()::text||g||n), '') from generate_series(1,18) n) as p from generate_series(1,200000) g")
+    check = "select count(*), sum(hashtext(p)::bigint), pg_size_pretty(pg_table_size('big')) from big"
+    want = sql("inventory", check); log("  loaded", want)
+    log("  cache:", sh("docker", "exec", f"{NAME}-control-plane", "df", "-h", "/mnt/cache").splitlines()[-1])
+    sql("orders", "insert into marker values('orders-2')"); target = {d: lsn(sql(d, "select pg_current_wal_flush_lsn()")) for d in ids}; s = time.time()
+    wait("remote durability", lambda: all(lsn(get("neondatabase", d)["status"]["recoverableLSN"]) >= target[d] for d in ids), 600)
+    log(f"  recoverableLSN covers both databases after {time.time() - s:.0f}s")
+
+    log("Lose only the pageserver volume")
+    sql("inventory", "insert into marker values('only-in-wal')"); at = lsn(sql("inventory", "select pg_current_wal_flush_lsn()"))
+    durable = lsn(get("neondatabase", "inventory")["status"]["recoverableLSN"]); s = time.time()
+    k("delete", "pvc", "home-pageserver-1", "--wait=false")
+    wait("old volume released", lambda: sh("kubectl", "get", "pv", "small", "-o", "jsonpath={.status.phase}") == "Released")
+    sh("docker", "exec", f"{NAME}-control-plane", "rm", "-rf", "/mnt/cache/data")
+    sh("kubectl", "patch", "pv", "small", "--type=json", "-p", '[{"op":"remove","path":"/spec/claimRef"}]')
+    time.sleep(3)
+    for o in (("neoncluster", "home"), ("neondatabase", "inventory"), ("neondatabase", "orders")): wait(f"{o} with a new cache", lambda: ready(*o))
+    log(f"  ready after {time.time() - s:.0f}s; the last commit was {'not ' if at > durable else ''}reported durable in S3 before")
+    assert sql("inventory", "select v from marker where v = 'only-in-wal'") == "only-in-wal" and sql("inventory", check) == want
+    assert ids == {d: get("neondatabase", d)["status"]["timelineID"] for d in ids} and get("neoncluster", "home")["status"]["epoch"] == 1
+    log("  ok, no commit lost, no recovery request, same timelines")
+
+    sql("inventory", "create table ticks(id bigserial primary key)")
+    dbs, markers = [database("inventory"), database("orders", adoptExisting=True)], ["orders-1", "orders-2"]
+    # The second round recovers a database that was itself recovered.
+    for epoch, seconds in ((1, 150), (2, 75)):
+        log(f"GATE 3, round {epoch}: abrupt total loss during writes")
+        w = subprocess.Popen(psql_cmd("inventory"), env=ENV, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        before, acked, start = {int(i) for i in sql("inventory", "select id from ticks").split()}, [], time.time()
+        while time.time() - start < seconds:
+            w.stdin.write("insert into ticks default values returning id;\nselect pg_current_wal_flush_lsn();\n"); w.stdin.flush()
+            i = int(w.stdout.readline()); acked.append((i, lsn(w.stdout.readline().strip()), time.time())); time.sleep(0.05)
+        claimed = lsn(get("neondatabase", "inventory")["status"]["recoverableLSN"])
+        killed = time.time(); sh("docker", "kill", f"{NAME}-control-plane"); w.kill(); sh("kind", "delete", "cluster", "--name", NAME); log("  cluster destroyed")
+
+        kubernetes()
+        apply(*SECRETS(), cluster(CREATE), *dbs); reason("neoncluster", "home", "ForeignOwner"); log("  unchanged manifests are refused")
+        recover = cluster({"mode": "Recover", "requestID": f"rebuild-{epoch}", "expectedEpoch": epoch, "previousOwnerFenced": True}); s = time.time(); apply(recover)
+        for d in ids: wait(d, lambda: ready("neondatabase", d), 300)
+        log(f"  recovered in {time.time() - s:.0f}s")
+        assert tenants == {d: get("neondatabase", d)["status"]["tenantID"] for d in ids}
+        assert sql("inventory", "select v from marker limit 1") == "inventory-1" and sql("orders", "select v from marker order by v").split() == markers
+        got = sql("inventory", check); assert got == want, (got, want)
+        have = {int(i) for i in sql("inventory", "select id from ticks").split()}
+        lost = [(i, l, t) for i, l, t in acked if i not in have]
+        assert before <= have, "rows from before this round are missing"
+        assert not [i for i, l, _ in lost if l <= claimed], "a commit inside the claimed boundary is missing"
+        log(f"  data intact; {len(lost)} of {len(acked)} acknowledged commits lost, the last {killed - min((t for *_, t in lost), default=killed):.0f}s")
+        apply(recover); time.sleep(10); assert get("neoncluster", "home")["status"]["epoch"] == epoch + 1; log("  replayed request is a no-op")
+        markers.append(f"orders-{epoch + 2}"); sql("orders", f"insert into marker values('{markers[-1]}')"); at = lsn(sql("orders", "select pg_current_wal_flush_lsn()"))
+        for p in ("home-pageserver", "home-safekeeper"):
+            k("delete", "pod", p); time.sleep(3)
+            for o in (("neoncluster", "home"), ("neondatabase", "inventory"), ("neondatabase", "orders")): wait(f"{o} after {p}", lambda: ready(*o))
+        assert sql("inventory", check) == want and sql("orders", "select v from marker order by v").split() == markers; log("  ordinary restarts after recovery ok")
+        wait("remote durability", lambda: lsn(get("neondatabase", "orders")["status"]["recoverableLSN"]) >= at, 300)
+    log("PASSED")
+except BaseException as e:
+    log("FAILED", type(e).__name__, e); diagnose()
+    if "--keep" not in sys.argv: cleanup()
+    sys.exit(1)
+cleanup()

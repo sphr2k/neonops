@@ -1,0 +1,63 @@
+name: CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      approve_v1:
+        description: Release v1.0.0
+        type: boolean
+        default: false
+concurrency:
+  group: ci-caller-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  plan:
+    permissions:
+      contents: write
+    uses: sphr2k/ci/.github/workflows/release-plan.yml@12a8e21b80e63912d7916345e2f9891867b9f870
+    with:
+      approve-v1: ${{ inputs.approve_v1 == true }}
+      # A merge that changes one of these paths releases a version.
+      shipped-paths: >-
+        [".", ":(exclude,glob)**/*_test.go", ":(exclude,glob)**/*.md", ":(exclude)docs", ":(exclude)hack",
+         ":(exclude)mise.toml", ":(exclude)mise.lock", ":(exclude).copier-answers.yml", ":(exclude).gitignore"]
+  build:
+    needs: plan
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (github.event_name == 'pull_request' || needs.plan.outputs.mode == 'build')
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: sphr2k/ci/.github/workflows/go-oci.yml@12a8e21b80e63912d7916345e2f9891867b9f870
+    with:
+      target: ./cmd/neonops
+      coordinated-release: true
+      verify-in-finalizer: true
+      version: ${{ needs.plan.outputs.version }}
+  release:
+    needs: [plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.mode == 'recover' ||
+       (needs.plan.outputs.mode == 'build' && needs.build.result == 'success'))
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    uses: sphr2k/ci/.github/workflows/release-finalize.yml@12a8e21b80e63912d7916345e2f9891867b9f870
+    with:
+      binary: neonops
+      artifacts: runtime
+      version: ${{ needs.plan.outputs.version }}
+      release-id: ${{ needs.plan.outputs.release-id }}
+      previous-version: ${{ needs.plan.outputs.previous-version }}
+      breaking: ${{ needs.plan.outputs.breaking }}
+      notes: ${{ needs.plan.outputs.notes }}
+      runtime-image: ${{ needs.build.outputs.candidate-image }}
+      runtime-digest: ${{ needs.build.outputs.candidate-digest }}

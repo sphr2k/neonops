@@ -2,6 +2,23 @@
 
 Status: proposed. The examples describe the intended API. The API group is provisional.
 
+## Goal and scope
+
+Provide bottomless PostgreSQL. S3 is the primary store. The pageserver volume is a cache and may be smaller than the database; the pageserver evicts layers and fetches them again on demand. Local volumes hold the only copy of WAL that has not reached S3 yet.
+
+Support one administrator, one Kubernetes cluster, one S3 provider and PostgreSQL 16. Pin one tested set of image digests.
+
+### Durability profiles
+
+| | Homelab, implemented | Production, later |
+| --- | --- | --- |
+| Safekeepers | 1 | 3 on separate nodes, a commit needs 2 |
+| Pageserver volume lost | Replaced automatically, no commit lost | Same |
+| Safekeeper volume lost | Commits not yet in S3 are lost, usually about a minute, more under load. Requires a recovery request. | No commit lost, the member is refilled from its peers |
+| Everything local lost | Same loss, recovery from S3 | Same loss, recovery from S3 |
+
+Three safekeepers are how Neon is meant to run. One is a deliberate good-enough choice for a small cluster.
+
 ## User outcome
 
 A GitOps user supplies an installed operator, a working default StorageClass, an S3-compatible bucket with an exclusive prefix and two Secrets in the workload namespace. Applying the following resources in either order must eventually produce a usable PostgreSQL endpoint. The user writes no PVCs, Pod manifests or initialization scripts.
@@ -39,7 +56,7 @@ spec:
   authSecretRef: inventory-auth
 ```
 
-Sizes and version illustrate the interface. A release must publish the exact Neon image digests, compatible PostgreSQL majors and tested storage backends. Reject unsupported combinations before allocating remote resources.
+Sizes illustrate the interface. The pageserver size sets the cache, not the database limit. It must hold uncompacted layers and compaction output at the same time, otherwise the pageserver fills its disk and hangs. The operator therefore derives the layer size from the volume and makes Neon stall writes before the stack of uncompacted layers outgrows it. The minimum is 1Gi. Plan more for several databases with heavy writes. Reject any PostgreSQL major other than 16 before allocating remote resources.
 
 ## API contract
 
@@ -47,8 +64,8 @@ All references are namespaced. Resolve each Secret by name in the same namespace
 
 | Resource | Contract |
 | --- | --- |
-| NeonCluster | One storage pair shared by its databases. Immutable clusterID, endpoint, bucket, region and normalized prefix. Each volume supports an optional storageClassName. Retain PVCs by default. |
-| NeonDatabase | One unsharded tenant, one root timeline, one writable compute and one application database named after databaseID. Immutable clusterRef, databaseID and major version. |
+| NeonCluster | One storage pair shared by its databases. Immutable clusterID, endpoint, bucket, region and normalized prefix. Each volume supports an optional storageClassName. Retain PVCs by default. A lost pageserver volume is replaced automatically. |
+| NeonDatabase | One unsharded tenant, one current timeline, one writable compute and one application database named after databaseID. Immutable clusterRef, databaseID and major version. Reusing the data of a deleted resource requires `adoptExisting: true`. An optional `backup` block schedules logical dumps. |
 | NeonBranch (later) | Separate writable child timeline with an explicit parent and optional historical LSN. Defer PITR and branch lifecycle until primary recovery passes. |
 
 Require DNS label IDs and names. Validate derived resource names before mutation. Reject ambiguous prefix components, conflicting resource ownership and duplicate IDs. Bind stable logical names to the registry independently of Kubernetes UIDs. Never silently adopt a different database on rename.
@@ -98,5 +115,6 @@ Verify that a controller restart during an offline Job cannot start a second vol
 ## Delivery order
 
 1. Prove create, connection and ordinary Pod replacement with real Neon binaries.
-2. Prove total local loss and safe refusal cases from [acceptance](acceptance.md). Both steps are release gates.
-3. Add branch creation, isolated logical restore, backup scheduling and optional preparation Jobs. Exclude HA, sharding, automatic failover, arbitrary hooks and scale-to-zero from the first release.
+2. Prove recovery after total local loss. Steps 1 and 2 are the release gates in [acceptance](acceptance.md).
+3. Ship scheduled logical backups to a location outside the cluster prefix. They are the only way back after losing the registry. Part of the first release.
+4. Add branch creation, isolated logical restore and optional preparation Jobs. Exclude HA, sharding, automatic failover, arbitrary hooks and scale-to-zero from the first release.
