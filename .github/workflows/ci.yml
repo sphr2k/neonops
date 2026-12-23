@@ -18,7 +18,7 @@ jobs:
   plan:
     permissions:
       contents: write
-    uses: sphr2k/ci/.github/workflows/release-plan.yml@a970e6fa68a43b38b8734766063b76fd7191c18a
+    uses: sphr2k/ci/.github/workflows/release-plan.yml@12a8e21b80e63912d7916345e2f9891867b9f870
     with:
       approve-v1: ${{ inputs.approve_v1 == true }}
       # A merge that changes one of these paths releases a version.
@@ -34,7 +34,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
-    uses: sphr2k/ci/.github/workflows/go-oci.yml@a970e6fa68a43b38b8734766063b76fd7191c18a
+    uses: sphr2k/ci/.github/workflows/go-oci.yml@12a8e21b80e63912d7916345e2f9891867b9f870
     with:
       target: ./cmd/neonops
       coordinated-release: true
@@ -50,7 +50,7 @@ jobs:
       contents: write
       packages: write
       id-token: write
-    uses: sphr2k/ci/.github/workflows/release-finalize.yml@a970e6fa68a43b38b8734766063b76fd7191c18a
+    uses: sphr2k/ci/.github/workflows/release-finalize.yml@12a8e21b80e63912d7916345e2f9891867b9f870
     with:
       binary: neonops
       artifacts: runtime
