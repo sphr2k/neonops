@@ -2,7 +2,7 @@
 
 Kubernetes operator that runs self-hosted Neon Postgres on a small cluster. Commit a database declaration to Git, supply credentials, and let the operator provision storage, compute and a stable SQL endpoint.
 
-**Early stage.** Create, restart, logical backup and recovery after total loss are implemented in Go. Branches are not.
+**Early stage.** Create, restart, recovery after total loss, branches, point-in-time recovery and logical backup and restore are implemented in Go.
 
 ## Use
 
@@ -10,7 +10,7 @@ Kubernetes operator that runs self-hosted Neon Postgres on a small cluster. Comm
 kubectl apply -k "github.com/sphr2k/neonops/config?ref=<version>"
 ```
 
-Then apply a [NeonCluster and a NeonDatabase](docs/spec.md#user-outcome). Applications read host and credentials from the Secret `<name>-connection`. After losing the cluster, follow [bootstrap intent](docs/spec.md#bootstrap-intent).
+Then apply a [NeonCluster and a NeonDatabase](docs/spec.md#user-outcome). Applications read host and credentials from the Secret `<name>-connection`. To go back in time or to copy a database, see [branches and point-in-time recovery](docs/spec.md#branches-point-in-time-recovery-and-dumps). After losing the cluster, follow [bootstrap intent](docs/spec.md#bootstrap-intent).
 
 The operator image is `ghcr.io/sphr2k/neonops`, for amd64 and arm64. Set its version and digest in both `image` and `OPERATOR_IMAGE` of the Deployment; the operator uses its own image to upload backups.
 

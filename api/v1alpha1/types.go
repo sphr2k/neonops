@@ -125,11 +125,32 @@ type Backup struct {
 	Storage  S3Location `json:"storage"`
 }
 
+// Source is what a new database starts with. The original is never changed.
+type Source struct {
+	// DatabaseID of the original in the same cluster. Its NeonDatabase may be deleted.
+	// With dumps it only names the directory and may be unknown to the cluster.
+	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`
+	DatabaseID string `json:"databaseID"`
+	// Time selects a past state. Without it the latest state is used.
+	Time *metav1.Time `json:"time,omitempty"`
+	// Dumps is the backup.storage of the original. It imports the newest dump, up to time if set, instead of branching.
+	Dumps *S3Location `json:"dumps,omitempty"`
+}
+
+type DeletionPolicy string
+
+const (
+	DeletionRetain DeletionPolicy = "Retain"
+	DeletionDelete DeletionPolicy = "Delete"
+)
+
+// +kubebuilder:validation:XValidation:rule="has(self.source) == has(oldSelf.source) && (!has(self.source) || self.source == oldSelf.source)",message="source is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.source) || has(self.source.dumps) || self.source.databaseID != self.databaseID",message="a database cannot be a branch of itself"
 // +kubebuilder:validation:XValidation:rule="self.clusterRef == oldSelf.clusterRef && self.databaseID == oldSelf.databaseID && self.postgresVersion == oldSelf.postgresVersion",message="clusterRef, databaseID and postgresVersion are immutable"
 type NeonDatabaseSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	ClusterRef string `json:"clusterRef"`
-	// DatabaseID is the stable identity in the registry and the PostgreSQL database name.
+	// DatabaseID is the stable identity in the registry and the PostgreSQL database name. A branch keeps the PostgreSQL name of its source.
 	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`
 	// +kubebuilder:validation:XValidation:rule="!(self in ['postgres','template0','template1'])",message="reserved database name"
 	DatabaseID string `json:"databaseID"`
@@ -139,8 +160,14 @@ type NeonDatabaseSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	AuthSecretRef string `json:"authSecretRef"`
 	// AdoptExisting permits reusing the data of a deleted NeonDatabase with this databaseID.
-	AdoptExisting bool    `json:"adoptExisting,omitempty"`
-	Backup        *Backup `json:"backup,omitempty"`
+	AdoptExisting bool `json:"adoptExisting,omitempty"`
+	// Source starts a new databaseID as a branch, a past state or an imported dump of another one.
+	Source *Source `json:"source,omitempty"`
+	Backup *Backup `json:"backup,omitempty"`
+	// DeletionPolicy decides whether deleting this resource also deletes the data. Delete cannot be undone.
+	// +kubebuilder:validation:Enum=Retain;Delete
+	// +kubebuilder:default=Retain
+	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
 }
 
 type NeonDatabaseStatus struct {

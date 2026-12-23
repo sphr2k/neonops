@@ -1,6 +1,6 @@
 # Acceptance plan
 
-`mise run e2e` runs the release gate on disposable kind clusters with RustFS outside Kubernetes. Run destructive scenarios only in disposable clusters with isolated buckets, credentials and volume identities.
+`mise run e2e` runs the release gate on disposable kind clusters with Cilium, and RustFS outside Kubernetes. Run destructive scenarios only in disposable clusters with isolated buckets, credentials and volume identities.
 
 ## Release gate
 
@@ -37,6 +37,13 @@ The implementation must behave this way because each case can destroy data. Thes
 5. Verify higher attachment generations, original tenant IDs, timelines branched from the original ones, correct distinct SQL rows and successful application login. Replay the request and verify unchanged epoch and identities. Then lose and recover the cluster a second time.
 6. Repeat with continuous writes and abrupt loss without waiting for upload. Compare acknowledged transaction markers recorded externally against the recovered set. Report missing commits and recovery duration. Fail if any marker within the claimed durable boundary is missing or the recovered history is inconsistent.
 
-## Additional gates when Jobs and branches ship
+## Access, branches and restore
 
-Inject duplicate Job starts, interrupted imports and lost receipts. Verify that partially restored candidates cannot receive application traffic. Branch from a known LSN, diverge the parent and child, then repeat the cold drill and verify both histories. For offline maintenance record that no workload used the claim concurrently with the Job.
+| Scenario | Required observation |
+| --- | --- |
+| Storage access | Without a token the management APIs and the data ports refuse, `/metrics` answers. A Pod outside the cluster's components cannot reach the broker or the internal compute port. |
+| Branch | Contains every acknowledged commit. Parent and child diverge without affecting each other. |
+| Point in time | Contains the last commit before the requested time and none after it, also for a time before a branch or recovery. |
+| Dump | Contents equal the source at the time of the dump. The Service opens only after the import. |
+| Deletion | `Delete` waits for dependent branches, then removes the remote objects of that database only. |
+| Total loss | Branches survive the recovery drill with their own history. |

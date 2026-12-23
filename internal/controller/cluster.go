@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,7 +32,8 @@ import (
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;create;update
 // +kubebuilder:rbac:groups="",resources=serviceaccounts/token,verbs=create
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update
-// +kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=batch,resources=cronjobs;jobs,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update
 
 type ClusterReconciler struct {
 	client.Client
@@ -39,7 +42,7 @@ type ClusterReconciler struct {
 
 func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).For(&api.NeonCluster{}).
-		Owns(&corev1.Pod{}).Owns(&corev1.Service{}).Owns(&appsv1.Deployment{}).Complete(r)
+		Owns(&corev1.Pod{}).Owns(&corev1.Service{}).Owns(&appsv1.Deployment{}).Owns(&networkingv1.NetworkPolicy{}).Complete(r)
 }
 
 func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -74,10 +77,6 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 func pageserverName(cluster string) string { return cluster + "-pageserver" }
 func safekeeperName(cluster string) string { return cluster + "-safekeeper" }
 func brokerName(cluster string) string     { return cluster + "-broker" }
-
-func pageserverClient(cl *api.NeonCluster) *neon.Client {
-	return neon.NewClient(fmt.Sprintf("http://%s.%s.svc:%d", pageserverName(cl.Name), cl.Namespace, neon.PageserverHTTP))
-}
 
 func (c Config) store(cfg registry.S3Config, clusterID string) *registry.Store {
 	return &registry.Store{Objects: c.NewObjects(cfg), ClusterID: clusterID}
@@ -115,13 +114,20 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cl *api.NeonCluster) 
 			}
 		}
 	}
-	if err := r.ensureStorage(ctx, cl, cfg, store, st, inst); err != nil {
+	keys, public, err := ensureKeys(ctx, r.Client, cl)
+	if err != nil {
+		return err
+	}
+	if err := ensureNetworkPolicies(ctx, r.Client, cl); err != nil {
+		return err
+	}
+	if err := r.ensureStorage(ctx, cl, cfg, store, st, inst, keys, public); err != nil {
 		return err
 	}
 	if st.ActiveOperation == nil {
 		return nil
 	}
-	if err := r.recoverDatabases(ctx, cl, store, inst.OwnerID); err != nil {
+	if err := r.recoverDatabases(ctx, cl, store, inst.OwnerID, pageserver(cl, keys)); err != nil {
 		return err
 	}
 	cl.Status.ActiveRequestID = ""
@@ -133,7 +139,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cl *api.NeonCluster) 
 // usually in the middle of the WAL stream, where the previous record is unknown and
 // PostgreSQL refuses to start in read-write mode. A branch may start there. Its own ID also
 // keeps new WAL apart from the archived WAL of the lost safekeeper.
-func (r *ClusterReconciler) recoverDatabases(ctx context.Context, cl *api.NeonCluster, store *registry.Store, ownerID string) error {
+func (r *ClusterReconciler) recoverDatabases(ctx context.Context, cl *api.NeonCluster, store *registry.Store, ownerID string, ps *neon.Pageserver) error {
 	st, err := store.Update(ctx, ownerID, func(s *registry.State) error {
 		for id, db := range s.Databases {
 			if db.State == registry.Created && s.ActiveOperation != nil && s.ActiveOperation.Branches[id] == "" {
@@ -145,7 +151,6 @@ func (r *ClusterReconciler) recoverDatabases(ctx context.Context, cl *api.NeonCl
 	if err != nil {
 		return err
 	}
-	ps := pageserverClient(cl)
 	conf := neon.NewTenantConfig(cl.Spec.Volumes.Pageserver.Size.Value())
 	for id, branch := range st.ActiveOperation.Branches {
 		db := st.Databases[id]
@@ -158,7 +163,7 @@ func (r *ClusterReconciler) recoverDatabases(ctx context.Context, cl *api.NeonCl
 			return waiting("Attaching", "timeline of database %q is not active yet", id)
 		}
 		if tl, err := ps.Timeline(ctx, db.TenantID, branch); errors.Is(err, neon.ErrNotFound) {
-			if err := ps.Branch(ctx, db.TenantID, branch, db.TimelineID); err != nil {
+			if err := ps.Branch(ctx, db.TenantID, branch, db.TimelineID, nil); err != nil {
 				return waiting("Branching", "database %q: %v", id, err)
 			}
 			return waiting("Branching", "database %q continues on timeline %s", id, branch)
@@ -231,10 +236,8 @@ func (r *ClusterReconciler) delete(ctx context.Context, cl *api.NeonCluster) (bo
 	return true, r.Update(ctx, cl)
 }
 
-func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonCluster, cfg registry.S3Config, store *registry.Store, st *registry.State, inst *Installation) error {
-	labels := func(component string) map[string]string {
-		return map[string]string{labelCluster: cl.Name, labelComponent: component}
-	}
+func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonCluster, cfg registry.S3Config, store *registry.Store, st *registry.State, inst *Installation, keys *neon.Keys, public string) error {
+	labels := func(component string) map[string]string { return componentLabels(cl, component) }
 	service := func(name, component string, ports ...int32) error {
 		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cl.Namespace}}
 		return apply(ctx, r.Client, cl, svc, "Service", func() {
@@ -304,11 +307,11 @@ func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonClust
 		}
 		creds = digest(v.AccessKeyID, v.SecretAccessKey)
 	}
-	pod := func(component string, port int32, path string, c corev1.Container) *corev1.Pod {
+	pod := func(component string, port int32, c corev1.Container) *corev1.Pod {
 		l := labels(component)
 		l[labelEpoch] = strconv.FormatInt(st.Epoch, 10)
 		c.Name, c.Image = component, r.Config.Images.Storage
-		c.ReadinessProbe = &corev1.Probe{PeriodSeconds: 3, ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: path, Port: intstr.FromInt32(port)}}}
+		c.ReadinessProbe = &corev1.Probe{PeriodSeconds: 3, ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/v1/status", Port: intstr.FromInt32(port)}}}
 		c.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m"), corev1.ResourceMemory: resource.MustParse("192Mi")}
 		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: cl.Name + "-" + component, Namespace: cl.Namespace, Labels: l},
@@ -320,16 +323,19 @@ func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonClust
 			},
 		}
 		mountCredentials(&p.Spec, &c, cl.Name, cl.Spec.Storage)
+		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "auth", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			SecretName: keysName(cl.Name), Items: []corev1.KeyToPath{{Key: "public.pem", Path: path.Base(neon.PublicKeyPath)}}}}})
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "auth", MountPath: path.Dir(neon.PublicKeyPath), ReadOnly: true})
 		p.Spec.Containers = []corev1.Container{c}
 		return p
 	}
 
 	// One component at a time, so an image change never replaces both at once.
-	sk := pod("safekeeper", neon.SafekeeperHTTP, "/v1/status", corev1.Container{
+	sk := pod("safekeeper", neon.SafekeeperHTTP, corev1.Container{
 		Command:      neon.SafekeeperCommand(cfg, safekeeperName(cl.Name), brokerName(cl.Name)),
 		VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data", SubPath: "data"}},
 	})
-	if state, _, err := workload.EnsureRunning(ctx, r.Client, cl, sk, creds); err != nil {
+	if state, _, err := workload.EnsureRunning(ctx, r.Client, cl, sk, digest(creds, public)); err != nil {
 		return err
 	} else if state != workload.Ready {
 		return waiting("SafekeeperNotReady", "safekeeper is %s", state)
@@ -338,6 +344,7 @@ func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonClust
 	upcall := fmt.Sprintf("%s/%s/%s/%d/", r.Config.UpcallURL, cl.Namespace, cl.Name, st.Epoch)
 	conf := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: pageserverName(cl.Name), Namespace: cl.Namespace}}
 	files := neon.PageserverConfig(cfg, brokerName(cl.Name), upcall, inst.Token)
+	files["safekeeper-token"] = keys.SafekeeperToken()
 	if err := apply(ctx, r.Client, cl, conf, "Secret", func() {
 		conf.Data = map[string][]byte{}
 		for k, v := range files {
@@ -346,13 +353,15 @@ func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonClust
 	}); err != nil {
 		return err
 	}
-	pspod := pod("pageserver", neon.PageserverHTTP, "/v1/status", corev1.Container{
+	pspod := pod("pageserver", neon.PageserverHTTP, corev1.Container{
 		Command: []string{"/bin/sh", "-c", "cp /config/*.toml /data/.neon/ && exec pageserver -D /data/.neon"},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "data", MountPath: "/data/.neon", SubPath: "data"}, {Name: "config", MountPath: "/config", ReadOnly: true}},
+		Env: []corev1.EnvVar{{Name: "NEON_AUTH_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: conf.Name}, Key: "safekeeper-token"}}}},
 	})
 	pspod.Spec.Volumes = append(pspod.Spec.Volumes, corev1.Volume{Name: "config", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: conf.Name}}})
-	if state, _, err := workload.EnsureRunning(ctx, r.Client, cl, pspod, digest(creds, files["pageserver.toml"])); err != nil {
+	if state, _, err := workload.EnsureRunning(ctx, r.Client, cl, pspod, digest(creds, public, files["pageserver.toml"])); err != nil {
 		return err
 	} else if state != workload.Ready {
 		return waiting("PageserverNotReady", "pageserver is %s", state)

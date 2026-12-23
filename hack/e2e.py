@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Release gate on disposable kind clusters: create, ordinary restart, total loss.
+"""Release gate on disposable kind clusters: create, access, ordinary restart, branch,
+point in time, dump, deletion, total loss.
 
 RustFS runs outside Kubernetes and is all that survives the loss. The pageserver
 volume is a 1 GiB filesystem, smaller than the database."""
@@ -46,8 +47,11 @@ def wait(what, f, secs=300):
 def reason(kind, name, want): wait(f"{name} {want}", lambda: (ready(kind, name)[1] == want, *ready(kind, name)), 180)
 
 
+BRANCHES = ("copy", "leaf", "past", "older")  # They keep the PostgreSQL name of inventory.
+
+
 def psql_cmd(db):
-    return ["kubectl", "-n", "apps", "exec", "-i", f"{db}-compute", "--", "env", "PGPASSWORD=s3cret-" + db, "psql", "-h", db, "-U", "app", "-d", db, "-qAtX", "-v", "ON_ERROR_STOP=1"]
+    return ["kubectl", "-n", "apps", "exec", "-i", f"{db}-compute", "--", "env", "PGPASSWORD=s3cret-" + db, "psql", "-h", db, "-U", "app", "-d", "inventory" if db in BRANCHES else db, "-qAtX", "-v", "ON_ERROR_STOP=1"]
 
 
 def sql(db, q): return sh(*psql_cmd(db), "-c", q)
@@ -69,12 +73,16 @@ def database(name, **spec):
             "spec": {"clusterRef": "home", "databaseID": name, "postgresVersion": 16, "authSecretRef": f"{name}-auth", **spec}}
 
 
-SECRETS = lambda: [secret("s3", accessKeyID="e2e", secretAccessKey="e2e-password"), *(secret(f"{d}-auth", username="app", password=f"s3cret-{d}") for d in ("inventory", "orders"))]
+SECRETS = lambda: [secret("s3", accessKeyID="e2e", secretAccessKey="e2e-password"), *(secret(f"{d}-auth", username="app", password=f"s3cret-{d}") for d in ("inventory", "orders", "restored", *BRANCHES))]
 CREATE = {"mode": "Create", "requestID": "initial-01"}
 
 
 def kubernetes():
-    sh("kind", "create", "cluster", "--name", NAME, "--wait", "120s")
+    # Cilium, because kindnet drops replies to Pods under a NetworkPolicy on kernels without NETFILTER_NETLINK_GLUE_CT.
+    sh("kind", "create", "cluster", "--name", NAME, "--config", "-",
+       stdin=json.dumps({"kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4", "networking": {"disableDefaultCNI": True}}))
+    sh("cilium", "install", "--version", "1.20.2", "--set", "operator.replicas=1")
+    sh("cilium", "status", "--wait", "--wait-duration", "5m")
     node = f"{NAME}-control-plane"
     sh("docker", "exec", node, "sh", "-c", "truncate -s 1G /cache.img && mkfs.ext4 -q /cache.img && mkdir -p /mnt/cache && mount -o loop /cache.img /mnt/cache && chmod 777 /mnt/cache")
     for i in (STORAGE, COMPUTE, OPERATOR): sh("kind", "load", "docker-image", "--name", NAME, i)
@@ -93,6 +101,19 @@ def kubernetes():
 def cleanup():
     sh("kind", "delete", "cluster", "--name", NAME, check=False)
     sh("docker", "rm", "-fv", S3, check=False)
+
+
+def markers_of(db): return sql(db, "select v from marker order by v").split()
+def objects(prefix): return s3(f"http://127.0.0.1:19000/databases?list-type=2&prefix={prefix.replace('/', '%2F')}").count("<Key>")
+
+
+def outside(*a):
+    """Runs in a Pod that is no component of the cluster."""
+    r = subprocess.run(["kubectl", "-n", "apps", "exec", "outsider", "--", *a], env=ENV, text=True, capture_output=True, timeout=60)
+    return (r.stdout + r.stderr).strip()
+
+
+def http(url, *a): return outside("curl", "-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", *a, url)[:3]
 
 
 def s3(*a): return sh("curl", "-sS", "--aws-sigv4", "aws:amz:auto:s3", "-u", "e2e:e2e-password", *a)
@@ -121,6 +142,20 @@ try:
     apply(*SECRETS(), cluster(CREATE), database("inventory"), database("orders"))
     log("  ok", ids)
 
+    log("Access without a token")
+    apply({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "outsider"}, "spec": {"containers": [{"name": "c", "image": STORAGE, "command": ["sleep", "infinity"]}]}})
+    k("wait", "pod/outsider", "--for=condition=Ready", "--timeout=60s")
+    ip = get("pod", "inventory-compute")["status"]["podIP"]
+    got = {u: http(f"http://{u}") for u in ("home-pageserver:9898/metrics", "home-safekeeper:7676/metrics", f"{ip}:3080/metrics", "home-pageserver:9898/v1/tenant", "home-safekeeper:7676/v1/tenant/timeline",
+                                          f"{ip}:3080/status", f"{ip}:3081/status", "home-broker:50051/", "home-pageserver:6400/", "home-safekeeper:5454/")}
+    log(" ", got); assert list(got.values()) == ["200"] * 3 + ["401"] * 2 + [got[f"{ip}:3080/status"]] + ["000"] * 4 and got[f"{ip}:3080/status"][0] == "4"
+    url = f"home-pageserver:9898/v1/tenant/{tenants['inventory']}"; assert http(url, "-X", "DELETE") == "401" and http(url, "-X", "DELETE", "-H", "Authorization: Bearer x.y.z")[0] == "4"
+    # A compute may reach the data ports, but not without its token.
+    for host, port in (("home-pageserver", 6400), ("home-safekeeper", 5454)):
+        out = subprocess.run(["kubectl", "-n", "apps", "exec", "inventory-compute", "--", "psql", "-w", f"host={host} port={port} user=x dbname=x", "-c", "show x"], env=ENV, text=True, capture_output=True, timeout=60).stderr
+        assert "password" in out, (host, out)
+    log("  ok, only status and metrics answer")
+
     log("GATE 2: ordinary restarts")
     claims = k("get", "pvc", "-o", "jsonpath={.items[*].metadata.uid}")
     for p in ("inventory-compute", "home-safekeeper", "home-pageserver"):
@@ -137,6 +172,39 @@ try:
     wait("orders", lambda: ready("neondatabase", "orders")); assert sql("orders", "select v from marker") == "orders-1"
     wait("logical backup", lambda: "backups/orders/" in s3("http://127.0.0.1:19000/databases?list-type=2&prefix=backups%2F"), 240)
     apply(database("orders", adoptExisting=True)); log("  ok, and a scheduled dump was uploaded")
+
+    log("Branch and point in time")
+    sql("inventory", "insert into marker values('kept')"); time.sleep(2); then = sql("inventory", "select to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"); time.sleep(2)
+    sql("inventory", "delete from marker where v = 'kept'; insert into marker values('mistake')"); s = time.time()
+    past, copy = database("past", source={"databaseID": "inventory", "time": then}), database("copy", source={"databaseID": "inventory"}, deletionPolicy="Delete")
+    apply(past, copy, database("future", authSecretRef="past-auth", source={"databaseID": "inventory", "time": "2099-01-01T00:00:00Z"}))
+    for d in ("past", "copy"): wait(d, lambda: ready("neondatabase", d))
+    log(f"  both ready after {time.time() - s:.0f}s"); reason("neondatabase", "future", "TimeInFuture"); k("delete", "neondatabase", "future", "--timeout=60s")
+    assert markers_of("past") == ["inventory-1", "kept"] and markers_of("copy") == ["inventory-1", "mistake"]
+    assert k("get", "secret", "past-connection", "-o", "go-template={{.data.dbname | base64decode}}") == "inventory"
+    sql("copy", "insert into marker values('copy-1')"); sql("inventory", "delete from marker where v = 'mistake'"); sql("past", "create table own(i int); insert into own values(1)")
+    apply(database("leaf", source={"databaseID": "copy"}, deletionPolicy="Delete")); wait("leaf", lambda: ready("neondatabase", "leaf"))
+    assert (markers_of("inventory"), markers_of("copy"), markers_of("leaf")) == (["inventory-1"], ["copy-1", "inventory-1", "mistake"], ["copy-1", "inventory-1", "mistake"])
+    try: apply(database("copy", source={"databaseID": "orders"})); raise AssertionError("source was changed")
+    except RuntimeError as e: assert "source is immutable" in str(e), e
+    log("  ok, histories are independent")
+
+    log("Delete data of branches")
+    timelines = {d: f"home/pageserver/tenants/{tenants['inventory']}/timelines/{get('neondatabase', d)['status']['timelineID']}/" for d in ("copy", "leaf", "inventory")}
+    wait("branches in S3", lambda: all(objects(t) for t in timelines.values()))
+    k("delete", "neondatabase", "copy", "--wait=false"); reason("neondatabase", "copy", "HasBranches"); assert markers_of("leaf") == ["copy-1", "inventory-1", "mistake"]
+    k("delete", "neondatabase", "leaf", "--timeout=120s"); k("wait", "neondatabase/copy", "--for=delete", "--timeout=120s")
+    wait("remote deletion", lambda: not objects(timelines["copy"]) and not objects(timelines["leaf"])); assert objects(timelines["inventory"]) and markers_of("inventory") == ["inventory-1"]
+    log("  ok, only the branches are gone")
+
+    log("Restore a dump")
+    apply(database("restored", source={"databaseID": "orders", "dumps": location("backups/")}, deletionPolicy="Delete")); wait("restored", lambda: ready("neondatabase", "restored"))
+    assert markers_of("restored") == ["orders-1"]; sql("restored", "insert into marker values('writable')"); sql("restored", "create index on marker(v)")
+    gone = get("neondatabase", "restored")["status"]["tenantID"]; k("delete", "pod", "home-pageserver"); time.sleep(3)
+    for o in (("neoncluster", "home"), ("neondatabase", "restored")): wait(f"{o}", lambda: ready(*o))
+    k("delete", "neondatabase", "restored", "--timeout=180s"); wait("tenant deletion", lambda: not objects(f"home/pageserver/tenants/{gone}/") and not objects(f"home/safekeeper/{gone}/"))
+    apply(database("restored", authSecretRef="restored-auth", source={"databaseID": "orders", "time": "2020-01-01T00:00:00Z", "dumps": location("backups/")}, deletionPolicy="Delete")); reason("neondatabase", "restored", "ImportFailed")
+    k("delete", "neondatabase", "restored", "--timeout=180s"); log("  ok, and its data was deleted again")
 
     log("Load more data than the pageserver volume holds")
     for i in range(16): sql("inventory", f"{'create table big as' if i == 0 else 'insert into big'} select g + {i}*200000 as id, (select string_agg(md5(random()::text||g||n), '') from generate_series(1,18) n) as p from generate_series(1,200000) g")
@@ -162,7 +230,7 @@ try:
     log("  ok, no commit lost, no recovery request, same timelines")
 
     sql("inventory", "create table ticks(id bigserial primary key)")
-    dbs, markers = [database("inventory"), database("orders", adoptExisting=True)], ["orders-1", "orders-2"]
+    dbs, markers = [database("inventory"), database("orders", adoptExisting=True), past], ["orders-1", "orders-2"]
     # The second round recovers a database that was itself recovered.
     for epoch, seconds in ((1, 150), (2, 75)):
         log(f"GATE 3, round {epoch}: abrupt total loss during writes")
@@ -177,13 +245,16 @@ try:
         kubernetes()
         apply(*SECRETS(), cluster(CREATE), *dbs); reason("neoncluster", "home", "ForeignOwner"); log("  unchanged manifests are refused")
         recover = cluster({"mode": "Recover", "requestID": f"rebuild-{epoch}", "expectedEpoch": epoch, "previousOwnerFenced": True}); s = time.time(); apply(recover)
-        for d in ids: wait(d, lambda: ready("neondatabase", d), 300)
+        for d in (*ids, "past"): wait(d, lambda: ready("neondatabase", d), 300)
         log(f"  recovered in {time.time() - s:.0f}s")
         assert tenants == {d: get("neondatabase", d)["status"]["tenantID"] for d in ids}
         assert sql("inventory", "select v from marker limit 1") == "inventory-1" and sql("orders", "select v from marker order by v").split() == markers
         got = sql("inventory", check); assert got == want, (got, want)
         have = {int(i) for i in sql("inventory", "select id from ticks").split()}
         lost = [(i, l, t) for i, l, t in acked if i not in have]
+        assert markers_of("past") == ["inventory-1", "kept"] and sql("past", "select i from own") == "1"; log("  the branch kept its own history")
+        apply(database("older", source={"databaseID": "inventory", "time": then}, deletionPolicy="Delete")); wait("older", lambda: ready("neondatabase", "older"))
+        assert markers_of("older") == ["inventory-1", "kept"]; k("delete", "neondatabase", "older", "--timeout=120s"); log("  point in time reaches back across the recovery")
         assert before <= have, "rows from before this round are missing"
         assert not [i for i, l, _ in lost if l <= claimed], "a commit inside the claimed boundary is missing"
         log(f"  data intact; {len(lost)} of {len(acked)} acknowledged commits lost, the last {killed - min((t for *_, t in lost), default=killed):.0f}s")

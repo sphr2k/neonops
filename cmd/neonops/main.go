@@ -43,6 +43,8 @@ func main() {
 		err = json.NewEncoder(os.Stdout).Encode(map[string]string{"name": "neonops", "version": version, "sourceRevision": sourceRevision})
 	case len(os.Args) > 1 && os.Args[1] == "upload":
 		err = upload(os.Args[2:])
+	case len(os.Args) > 1 && os.Args[1] == "download":
+		err = download(os.Args[2:])
 	default:
 		err = run()
 	}
@@ -56,7 +58,7 @@ func run() error {
 	cfg := controller.Config{NewObjects: func(c registry.S3Config) registry.Objects { return registry.NewS3(c) }}
 	flag.StringVar(&cfg.Images.Storage, "storage-image", storageImage, "Neon storage image")
 	flag.StringVar(&cfg.Images.Compute, "compute-image", computeImage, "Neon PostgreSQL 16 compute image")
-	flag.StringVar(&cfg.Images.Operator, "operator-image", os.Getenv("OPERATOR_IMAGE"), "this image, used to upload backups")
+	flag.StringVar(&cfg.Images.Operator, "operator-image", os.Getenv("OPERATOR_IMAGE"), "this image, used to upload and download dumps")
 	flag.StringVar(&cfg.UpcallURL, "upcall-url", "http://neonops-upcall.neonops-system.svc:8082", "URL at which pageservers reach this operator")
 	flag.Parse()
 	ctrl.SetLogger(zap.New())
@@ -96,8 +98,55 @@ func run() error {
 
 func upload(args []string) error {
 	fs := flag.NewFlagSet("upload", flag.ExitOnError)
-	file, prefix := fs.String("file", "", "file to upload"), fs.String("prefix", "", "key prefix")
-	c := registry.S3Config{Credentials: registry.StaticCredentials(os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"))}
+	file, c := location(fs)
+	_ = fs.Parse(args)
+	f, err := os.Open(*file)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	key := c.Prefix + registry.DumpName(time.Now())
+	_, err = transfermanager.New(registry.NewS3(*c).Client).UploadObject(context.Background(), &transfermanager.UploadObjectInput{Bucket: &c.Bucket, Key: aws.String(key), Body: f})
+	if err == nil {
+		fmt.Println("uploaded", key)
+	}
+	return err
+}
+
+// download fetches the newest dump, or the newest one uploaded up to a time.
+func download(args []string) error {
+	fs := flag.NewFlagSet("download", flag.ExitOnError)
+	file, c := location(fs)
+	until := time.Now()
+	fs.Func("until", "ignore dumps after this RFC 3339 time", func(s string) (err error) {
+		until, err = time.Parse(time.RFC3339, s)
+		return err
+	})
+	_ = fs.Parse(args)
+	ctx, s3 := context.Background(), registry.NewS3(*c)
+	keys, err := s3.List(ctx, "", 0)
+	if err != nil {
+		return err
+	}
+	name := registry.NewestDump(keys, until)
+	if name == "" {
+		return fmt.Errorf("no dump in %s up to %s", c.Prefix, until.UTC().Format(time.RFC3339))
+	}
+	f, err := os.Create(*file)
+	if err != nil {
+		return err
+	}
+	if _, err := transfermanager.New(s3.Client).DownloadObject(ctx, &transfermanager.DownloadObjectInput{Bucket: &c.Bucket, Key: aws.String(c.Prefix + name), WriterAt: f}); err != nil {
+		return err
+	}
+	fmt.Println("downloaded", c.Prefix+name)
+	return f.Close()
+}
+
+// location defines the flags for a file and its place in S3. Credentials come from the environment.
+func location(fs *flag.FlagSet) (*string, *registry.S3Config) {
+	file := fs.String("file", "", "local file")
+	c := &registry.S3Config{Credentials: registry.StaticCredentials(os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"))}
 	if url := os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI"); url != "" {
 		c.Credentials = registry.EndpointCredentials(url, func() (string, error) {
 			token, err := os.ReadFile(os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"))
@@ -107,16 +156,6 @@ func upload(args []string) error {
 	fs.StringVar(&c.Endpoint, "endpoint", "", "S3 endpoint")
 	fs.StringVar(&c.Region, "region", "auto", "S3 region")
 	fs.StringVar(&c.Bucket, "bucket", "", "S3 bucket")
-	_ = fs.Parse(args)
-	f, err := os.Open(*file)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	key := *prefix + time.Now().UTC().Format("20060102T150405Z") + ".dump"
-	_, err = transfermanager.New(registry.NewS3(c).Client).UploadObject(context.Background(), &transfermanager.UploadObjectInput{Bucket: &c.Bucket, Key: aws.String(key), Body: f})
-	if err == nil {
-		fmt.Println("uploaded", key)
-	}
-	return err
+	fs.StringVar(&c.Prefix, "prefix", "", "key prefix")
+	return file, c
 }

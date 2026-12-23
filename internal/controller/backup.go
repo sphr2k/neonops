@@ -37,24 +37,32 @@ func (r *DatabaseReconciler) ensureBackup(ctx context.Context, db *api.NeonDatab
 		return corev1.EnvVar{Name: env, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: db.Name + "-connection"}, Key: key}}}
 	}
-	mounts := []corev1.VolumeMount{{Name: "work", MountPath: "/work"}}
-	dump := corev1.Container{Name: "dump", Image: r.Config.Images.Compute, VolumeMounts: mounts,
+	dump := corev1.Container{Name: "dump", Image: r.Config.Images.Compute, VolumeMounts: workMount(),
 		Command: []string{"/usr/local/bin/pg_dump", "--format=custom", "--file=/work/dump"},
 		Env:     []corev1.EnvVar{conn("PGHOST", "host"), conn("PGPORT", "port"), conn("PGDATABASE", "dbname"), conn("PGUSER", "username"), conn("PGPASSWORD", "password")}}
-	upload := corev1.Container{Name: "upload", Image: r.Config.Images.Operator, VolumeMounts: mounts,
+	upload := corev1.Container{Name: "upload", Image: r.Config.Images.Operator, VolumeMounts: workMount(),
 		Args: []string{"upload", "--file=/work/dump", "--endpoint=" + to.Endpoint, "--region=" + to.Region, "--bucket=" + to.Bucket, "--prefix=" + to.Prefix + db.Spec.DatabaseID + "/"}}
 	return apply(ctx, r.Client, db, job, "CronJob", func() {
 		job.Spec.Schedule, job.Spec.TimeZone = db.Spec.Backup.Schedule, new("Etc/UTC")
 		job.Spec.ConcurrencyPolicy = batchv1.ForbidConcurrent
 		job.Spec.JobTemplate.Spec.BackoffLimit = new(int32(2))
 		pod := &job.Spec.JobTemplate.Spec.Template.Spec
-		pod.RestartPolicy, pod.AutomountServiceAccountToken = corev1.RestartPolicyNever, new(false)
-		pod.SecurityContext = &corev1.PodSecurityContext{RunAsUser: new(int64(1000)), RunAsGroup: new(int64(1000)), FSGroup: new(int64(1000)), RunAsNonRoot: new(true)}
-		pod.Volumes = []corev1.Volume{{Name: "work", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+		dumpPod(pod)
 		pod.ServiceAccountName = ""
 		mountCredentials(pod, &upload, cl.Name, to)
 		pod.DeprecatedServiceAccount = pod.ServiceAccountName
 		pod.InitContainers = []corev1.Container{dump}
 		pod.Containers = []corev1.Container{upload}
 	})
+}
+
+func workMount() []corev1.VolumeMount {
+	return []corev1.VolumeMount{{Name: "work", MountPath: "/work"}}
+}
+
+// dumpPod prepares a finite Pod that hands a dump from one container to the next.
+func dumpPod(pod *corev1.PodSpec) {
+	pod.RestartPolicy, pod.AutomountServiceAccountToken = corev1.RestartPolicyNever, new(false)
+	pod.SecurityContext = &corev1.PodSecurityContext{RunAsUser: new(int64(1000)), RunAsGroup: new(int64(1000)), FSGroup: new(int64(1000)), RunAsNonRoot: new(true)}
+	pod.Volumes = []corev1.Volume{{Name: "work", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 }

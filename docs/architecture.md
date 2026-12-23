@@ -23,7 +23,7 @@ flowchart TD
   SK -->|WAL archive| Data
 ```
 
-The operator owns lifecycle decisions. SQL traffic flows directly to compute. The broker supports discovery. It does not own placement. Use one stable internal Service per storage component. Keep management endpoints private and limit access to the controller and required peers. Expose SQL only to intended clients. Define transport security and network policy for the target cluster before deployment.
+The operator owns lifecycle decisions. SQL traffic flows directly to compute. The broker supports discovery. It does not own placement. Use one stable internal Service per storage component. Management and data endpoints of the storage components require [tokens signed by the operator](spec.md#access-to-storage), and NetworkPolicies close what Neon cannot authenticate. Traffic inside the cluster is not encrypted.
 
 | Component | Kubernetes representation | Replacement rule |
 | --- | --- | --- |
@@ -31,7 +31,6 @@ The operator owns lifecycle decisions. SQL traffic flows directly to compute. Th
 | Pageserver | Singleton Pod, Service, dedicated PVC | Reuse the known claim. Replace a lost one and attach every tenant at a higher generation. |
 | Safekeeper | Singleton Pod, Service, dedicated PVC | Preserve local WAL, block unexplained volume replacement |
 | Compute | One Pod per active timeline, stable Service | Regenerate configuration and prove previous writer stopped |
-| Recovery compute | Isolated Pod with private connectivity | Never select it through the application Service during validation |
 | Finite operation | Job with bounded lifetime and scoped identity | Resume from durable evidence |
 | Operator | Deployment with leader election | Read authoritative state before acting |
 
