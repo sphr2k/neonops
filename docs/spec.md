@@ -2,6 +2,12 @@
 
 Status: proposed. The examples describe the intended API. The API group is provisional.
 
+## Goal and scope
+
+Provide bottomless PostgreSQL. S3 is the primary store. The pageserver volume is a cache and may be smaller than the database; the pageserver evicts layers and fetches them again on demand. Local volumes hold the only copy of WAL that has not reached S3 yet.
+
+Support one administrator, one Kubernetes cluster, one S3 provider and PostgreSQL 16. Pin one tested set of image digests.
+
 ## User outcome
 
 A GitOps user supplies an installed operator, a working default StorageClass, an S3-compatible bucket with an exclusive prefix and two Secrets in the workload namespace. Applying the following resources in either order must eventually produce a usable PostgreSQL endpoint. The user writes no PVCs, Pod manifests or initialization scripts.
@@ -39,7 +45,7 @@ spec:
   authSecretRef: inventory-auth
 ```
 
-Sizes and version illustrate the interface. A release must publish the exact Neon image digests, compatible PostgreSQL majors and tested storage backends. Reject unsupported combinations before allocating remote resources.
+Sizes illustrate the interface. The pageserver size sets the cache, not the database limit. Reject any PostgreSQL major other than 16 before allocating remote resources.
 
 ## API contract
 
@@ -98,5 +104,6 @@ Verify that a controller restart during an offline Job cannot start a second vol
 ## Delivery order
 
 1. Prove create, connection and ordinary Pod replacement with real Neon binaries.
-2. Prove total local loss and safe refusal cases from [acceptance](acceptance.md). Both steps are release gates.
-3. Add branch creation, isolated logical restore, backup scheduling and optional preparation Jobs. Exclude HA, sharding, automatic failover, arbitrary hooks and scale-to-zero from the first release.
+2. Prove recovery after total local loss. Steps 1 and 2 are the release gates in [acceptance](acceptance.md).
+3. Ship scheduled logical backups to a location outside the cluster prefix. They are the only way back after losing the registry. Part of the first release.
+4. Add branch creation, isolated logical restore and optional preparation Jobs. Exclude HA, sharding, automatic failover, arbitrary hooks and scale-to-zero from the first release.

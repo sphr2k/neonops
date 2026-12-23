@@ -4,6 +4,12 @@ Design proposal for a Kubernetes operator that runs self-hosted Neon Postgres on
 
 **Design stage.** This repository contains a specification and architecture decisions. There is no installable operator or CRD yet.
 
+## Why Neon?
+
+Bottomless PostgreSQL: object storage is the primary store, local disks are a cache. A database can outgrow the pageserver volume. PostgreSQL with S3 backups, such as CloudNativePG, still needs the full data directory on local disk.
+
+NeonOps serves one administrator on one cluster with one S3 provider and one PostgreSQL major version.
+
 ## What survives a cluster rebuild?
 
 Local persistent volumes serve normal restarts. Object storage holds Neon data and a separate operator registry. After loss of all local volumes, an administrator fences the old installation and authorizes recovery against the same registry. The operator rebuilds the database up to a verified remote recovery point. Recent acknowledged transactions can be lost.

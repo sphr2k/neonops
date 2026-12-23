@@ -4,12 +4,20 @@ These are proposed tests. No NeonOps runtime has been qualified. Run destructive
 
 ## Release gate
 
-Use real pinned Neon images, a Kubernetes cluster with dynamic provisioning and an independent S3 endpoint. Run backend conformance against every advertised provider, including R2 before claiming support. Record image digests, Kubernetes and CSI versions, backend, request IDs, timings, SQL evidence and LSNs. Redact credentials.
+Use real pinned Neon images, a Kubernetes cluster with dynamic provisioning and an independent S3 endpoint. Test against the one provider in use. Record image digests, Kubernetes and CSI versions, backend, request IDs, timings, SQL evidence and LSNs. Redact credentials.
 
 | Scenario | Required observation |
 | --- | --- |
 | GitOps bootstrap | Apply resources in reverse order, then reapply. One tenant and timeline, stable Service and usable application login. No user-authored claims. |
 | Ordinary restart | Delete a compute Pod and restart each storage Pod gracefully. Keep PVC identities, mappings and committed marker rows. No cold takeover. |
+| Total loss | Pass the [recovery drill](#whole-cluster-recovery-drill) on a pageserver volume smaller than the database. |
+
+## Safety behavior
+
+The implementation must behave this way because each case can destroy data. These are not separate release gates.
+
+| Scenario | Required observation |
+| --- | --- |
 | Storage outage | Return 403, timeout and partial listings. No initialization, replacement mapping or false recovery success. |
 | Concurrent ownership | Race two installations against an empty prefix. Exactly one registry reservation succeeds. Replaying Git from a foreign installation cannot attach. |
 | Lost response | Interrupt after intent, successful CAS, Neon attachment and receipt write in separate runs. Resume the same step or block on uncertainty. No duplicate tenant or generation allocation. |

@@ -10,6 +10,7 @@ flowchart TD
   CR --> Op[NeonOps reconciler]
   Op --> Registry[(S3 registry and journal)]
   Op -->|management API| PS[Pageserver]
+  PS -->|re-attach, validate| Op
   Op -->|manage| K[Pods, PVCs, Services and Jobs]
   App[Application] --> Svc[SQL Service]
   Svc --> C[Compute per timeline]
@@ -56,6 +57,19 @@ Use owner references on disposable children and explicit retention for claims. L
 | Local PVCs | Working data and potentially the only copy of recent acknowledged WAL |
 
 Separate operator and runtime credentials where supported. Runtime Pods must have no access to the registry. Limit controller RBAC to managed namespaces and required resource types. Disable API token mounts for data-plane Pods and ordinary Jobs. Keep sensitive input out of Job arguments and logs.
+
+## Pageserver upcalls
+
+The pageserver calls its control plane. NeonOps serves this API over a stable internal Service, backed by the S3 registry.
+
+| Call | When | Behavior |
+| --- | --- | --- |
+| `POST /re-attach` | Every pageserver start | Durably reserve a higher generation for each attached tenant, then return the tenants with their generations. Return only tenants the registry marks as attached to this owner. |
+| `POST /validate` | Before remote deletions take effect | Confirm a tenant only if the supplied generation equals the latest reservation. |
+
+The pageserver retries both calls until they succeed and serves no tenants before `re-attach` answers. A pageserver restart therefore needs a running operator and a reachable registry. Running databases continue while the operator is down, but remote deletions wait. Never use `control_plane_emergency_mode`: it attaches tenants with their last known generation and bypasses this protocol.
+
+After loss of the pageserver volume, `re-attach` alone does not restore tenants. The operator attaches them through the management API, as in [cold attachment](recovery.md#cold-attachment).
 
 ## Neon adapter
 
