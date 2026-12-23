@@ -12,11 +12,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 type S3Config struct {
-	Endpoint, Region, Bucket, Prefix, AccessKeyID, SecretAccessKey string
+	Endpoint, Region, Bucket, Prefix string
+	Credentials                      aws.CredentialsProvider
 }
 
 type S3Objects struct {
@@ -24,10 +26,23 @@ type S3Objects struct {
 	cfg    S3Config
 }
 
+// StaticCredentials never expire.
+func StaticCredentials(accessKeyID, secretAccessKey string) aws.CredentialsProvider {
+	return credentials.NewStaticCredentialsProvider(accessKeyID, secretAccessKey, "")
+}
+
+// EndpointCredentials loads credentials from an AWS container credentials endpoint and renews them before they expire.
+func EndpointCredentials(url string, token func() (string, error)) aws.CredentialsProvider {
+	return aws.NewCredentialsCache(endpointcreds.New(url, func(o *endpointcreds.Options) {
+		o.HTTPClient = awshttp.NewBuildableClient().WithTimeout(30 * time.Second)
+		o.AuthorizationTokenProvider = endpointcreds.TokenProviderFunc(token)
+	}), func(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = 5 * time.Minute })
+}
+
 func NewS3(cfg S3Config) *S3Objects {
 	return &S3Objects{cfg: cfg, Client: s3.New(s3.Options{
 		BaseEndpoint: aws.String(cfg.Endpoint), Region: cfg.Region, UsePathStyle: true,
-		Credentials:                credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
+		Credentials:                cfg.Credentials,
 		HTTPClient:                 awshttp.NewBuildableClient().WithTimeout(30 * time.Second),
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,

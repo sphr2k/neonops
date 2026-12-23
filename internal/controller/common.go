@@ -120,14 +120,6 @@ func secretValues(ctx context.Context, c client.Client, ns, name string, keys ..
 	return out, nil
 }
 
-func s3Config(ctx context.Context, c client.Client, ns string, l api.S3Location) (registry.S3Config, error) {
-	v, err := secretValues(ctx, c, ns, l.CredentialsSecretRef, "accessKeyID", "secretAccessKey")
-	if err != nil {
-		return registry.S3Config{}, err
-	}
-	return registry.S3Config{Endpoint: l.Endpoint, Region: l.Region, Bucket: l.Bucket, Prefix: l.Prefix, AccessKeyID: v[0], SecretAccessKey: v[1]}, nil
-}
-
 // apply creates or updates an owned object and refuses to touch a foreign one.
 func apply(ctx context.Context, c client.Client, owner, obj client.Object, kind string, mutate func()) error {
 	_, err := controllerutil.CreateOrUpdate(ctx, c, obj, func() error {
@@ -146,11 +138,4 @@ func digest(parts ...string) string {
 		_, _ = fmt.Fprintf(h, "%d:%s", len(p), p)
 	}
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-func awsEnv(secret string) []corev1.EnvVar {
-	ref := func(name, key string) corev1.EnvVar {
-		return corev1.EnvVar{Name: name, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: secret}, Key: key}}}
-	}
-	return []corev1.EnvVar{ref("AWS_ACCESS_KEY_ID", "accessKeyID"), ref("AWS_SECRET_ACCESS_KEY", "secretAccessKey")}
 }

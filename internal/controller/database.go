@@ -97,7 +97,7 @@ func (r *DatabaseReconciler) open(ctx context.Context, db *api.NeonDatabase) (*a
 	} else if err != nil {
 		return nil, nil, nil, err
 	}
-	cfg, err := s3Config(ctx, r.Client, cl.Namespace, cl.Spec.Storage)
+	cfg, err := s3Config(ctx, r.Client, cl)
 	if err != nil {
 		return nil, nil, nil, err
 	}

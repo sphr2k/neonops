@@ -13,7 +13,19 @@ const (
 	Degraded         = "Degraded"
 )
 
+// CredentialsEndpoint issues short-lived S3 credentials for a Kubernetes identity.
+// It speaks the protocol of AWS container credentials.
+type CredentialsEndpoint struct {
+	// URL is loaded as it is. It names the bucket and prefix if the endpoint needs them.
+	// +kubebuilder:validation:Pattern=`^https://[^?#\s]+$`
+	URL string `json:"url"`
+	// Audience of the tokens for the ServiceAccount <cluster>-storage, which NeonOps creates.
+	// +kubebuilder:validation:MinLength=1
+	Audience string `json:"audience"`
+}
+
 // S3Location is an S3-compatible bucket with an exclusive prefix.
+// +kubebuilder:validation:XValidation:rule="has(self.credentialsSecretRef) != has(self.credentialsEndpoint)",message="set either credentialsSecretRef or credentialsEndpoint"
 type S3Location struct {
 	// +kubebuilder:validation:Pattern=`^https?://[A-Za-z0-9.:-]+$`
 	Endpoint string `json:"endpoint"`
@@ -28,7 +40,9 @@ type S3Location struct {
 	Prefix string `json:"prefix"`
 	// CredentialsSecretRef names a Secret with accessKeyID and secretAccessKey.
 	// +kubebuilder:validation:MinLength=1
-	CredentialsSecretRef string `json:"credentialsSecretRef"`
+	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`
+	// CredentialsEndpoint replaces the Secret with credentials that expire.
+	CredentialsEndpoint *CredentialsEndpoint `json:"credentialsEndpoint,omitempty"`
 }
 
 type Volume struct {

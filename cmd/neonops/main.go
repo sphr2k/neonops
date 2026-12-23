@@ -70,9 +70,9 @@ func run() error {
 	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme, HealthProbeBindAddress: ":8081", LeaderElection: true, LeaderElectionID: "neonops.sphr2k.io", LeaderElectionReleaseOnCancel: true,
-		// Read Secrets directly instead of caching every Secret of the Kubernetes cluster, and claims
+		// Read Secrets and ServiceAccounts directly instead of caching all of the Kubernetes cluster, and claims
 		// because a stale "not found" would look like a lost volume.
-		Client: client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.PersistentVolumeClaim{}}}},
+		Client: client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.ServiceAccount{}, &corev1.PersistentVolumeClaim{}}}},
 	})
 	if err != nil {
 		return err
@@ -97,7 +97,13 @@ func run() error {
 func upload(args []string) error {
 	fs := flag.NewFlagSet("upload", flag.ExitOnError)
 	file, prefix := fs.String("file", "", "file to upload"), fs.String("prefix", "", "key prefix")
-	c := registry.S3Config{AccessKeyID: os.Getenv("AWS_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY")}
+	c := registry.S3Config{Credentials: registry.StaticCredentials(os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"))}
+	if url := os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI"); url != "" {
+		c.Credentials = registry.EndpointCredentials(url, func() (string, error) {
+			token, err := os.ReadFile(os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"))
+			return string(token), err
+		})
+	}
 	fs.StringVar(&c.Endpoint, "endpoint", "", "S3 endpoint")
 	fs.StringVar(&c.Region, "region", "auto", "S3 region")
 	fs.StringVar(&c.Bucket, "bucket", "", "S3 bucket")
