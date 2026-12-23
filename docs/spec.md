@@ -78,6 +78,23 @@ The flag records an administrator's assertion. It cannot stop an old process. Re
 - Deletion withdraws endpoints and stops owned compute before cleanup. Block cluster deletion while dependent databases are active. Retain remote data, registry entries and claims. Reuse requires explicit recovery or adoption. No implicit purge, including on GitOps prune. Namespace deletion can still destroy PVCs.
 - On compatible image updates pin a tested component set, serialize changes and check readiness before routing traffic. Block unknown on-disk compatibility and major upgrades. No automatic downgrade.
 
+## Workload lifecycle
+
+Keep the Kubernetes mechanics in a small Go package such as `internal/workload`. The cluster and database reconcilers decide which process may run, when replacement is safe and which recovery step is authorized. The package takes Kubernetes types and explicit identities. It must work without Neon API calls or CloudNativePG CRDs.
+
+| Operation | Required behavior |
+| --- | --- |
+| `Inspect` | Read the Pod, expected claim UIDs, current consumers and related Jobs. Report readiness, termination, missing or conflicting claims, and pending operations separately. Never mutate. |
+| `EnsureStopped` | Stop only the expected Pod UID. Wait for termination and any required volume release. Report uncertainty to the reconciler for fencing. |
+| `EnsureRunning` | Converge a permitted singleton on its recorded claims. Return a replacement request for immutable drift. Never recreate a missing claim with existing data history. |
+| `EnsureJob` | Bind the Job to a durable operation and step ID. Inspect existing work and verify the input digest. Require a confirmed receipt before advancing. |
+
+Each call must tolerate replay and expose pending, blocked or complete outcomes. A PVC without a Pod may belong to a pending Job. Reattach only after checking operation ownership, claim identity and permission to start. Treat Pod readiness as an availability signal. It cannot establish writer exclusion.
+
+Use CloudNativePG's [PVC classifier](https://github.com/cloudnative-pg/cloudnative-pg/blob/f3cdc4533e1c61d835fc212c81e4c534ea20ed6c/pkg/reconciler/persistentvolumeclaim/status.go#L245) and [instance reattachment loop](https://github.com/cloudnative-pg/cloudnative-pg/blob/f3cdc4533e1c61d835fc212c81e4c534ea20ed6c/internal/controller/cluster_create.go#L1593) as implementation references. [ADR 0002](adr/0002-workloads.md#source-reuse) covers copying, adaptation and optional Go module reuse.
+
+Verify that a controller restart during an offline Job cannot start a second volume consumer, a recreated same-name PVC with a different UID blocks startup, and a harmless API default does not trigger a replacement loop.
+
 ## Delivery order
 
 1. Prove create, connection and ordinary Pod replacement with real Neon binaries.

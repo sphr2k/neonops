@@ -22,3 +22,7 @@ The first release targets one pageserver, one safekeeper and one writable comput
 1. [Use a single storage pair and a remote registry](docs/adr/0001-storage.md)
 2. [Manage singleton Pods and PVCs directly](docs/adr/0002-workloads.md)
 3. [Journal operations and require explicit takeover](docs/adr/0003-recovery.md)
+
+## License
+
+NeonOps is licensed under the [Apache License, Version 2.0](LICENSE) (SPDX: Apache-2.0). See [ADR 0002](docs/adr/0002-workloads.md#source-reuse) for third-party code reuse.
