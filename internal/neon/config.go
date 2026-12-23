@@ -18,7 +18,12 @@ const (
 	SafekeeperHTTP = 7676
 	BrokerPort     = 50051
 	ComputePort    = 55433
+	// ComputeHTTP serves metrics. Everything else on it needs a key that no one has.
+	ComputeHTTP = 3080
 )
+
+// PublicKeyPath is where the storage components find the public key.
+const PublicKeyPath = "/auth/public.pem"
 
 func remoteStorage(s registry.S3Config, component string) string {
 	return fmt.Sprintf("{endpoint=%q,bucket_name=%q,bucket_region=%q,prefix_in_bucket=%q}", s.Endpoint, s.Bucket, s.Region, s.Prefix+component)
@@ -33,10 +38,13 @@ listen_pg_addr='0.0.0.0:%d'
 listen_http_addr='0.0.0.0:%d'
 control_plane_api=%q
 control_plane_api_token=%q
+http_auth_type='NeonJWT'
+pg_auth_type='NeonJWT'
+auth_validation_public_key_path=%q
 virtual_file_io_mode='buffered'
 disk_usage_based_eviction={max_usage_pct=60,min_avail_bytes=0,period='5s'}
 remote_storage=%s
-`, brokerHost, BrokerPort, PageserverPG, PageserverHTTP, upcallURL, token, remoteStorage(s, "pageserver")),
+`, brokerHost, BrokerPort, PageserverPG, PageserverHTTP, upcallURL, token, PublicKeyPath, remoteStorage(s, "pageserver")),
 	}
 }
 
@@ -48,6 +56,8 @@ func SafekeeperCommand(s registry.S3Config, host, brokerHost string) []string {
 		"--id=1",
 		fmt.Sprintf("--broker-endpoint=http://%s:%d", brokerHost, BrokerPort),
 		"--partial-backup-timeout=3m",
+		"--pg-auth-public-key-path=" + PublicKeyPath,
+		"--http-auth-public-key-path=" + PublicKeyPath,
 		"-D", "/data",
 		"--remote-storage=" + remoteStorage(s, "safekeeper"),
 	}
@@ -97,6 +107,8 @@ func scram(username, password, saltSeed string) (string, error) {
 type Compute struct {
 	Name, TenantID, TimelineID, Database, Username, Password string
 	PageserverHost, SafekeeperHost                           string
+	// StorageToken grants access to the tenant on the pageserver and the safekeeper.
+	StorageToken string
 }
 
 func (c Compute) Config() ([]byte, error) {
@@ -131,7 +143,7 @@ func (c Compute) Config() ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"spec": map[string]any{
 			"format_version": 1, "timestamp": "2025-01-01T00:00:00Z", "operation_uuid": "00000000-0000-0000-0000-000000000000",
-			"suspend_timeout_seconds": -1, "delta_operations": []any{},
+			"suspend_timeout_seconds": -1, "delta_operations": []any{}, "storage_auth_token": c.StorageToken,
 			"cluster": map[string]any{
 				"cluster_id": c.Name, "name": c.Name, "state": "restarted", "settings": settings,
 				"roles":     []any{map[string]any{"name": c.Username, "encrypted_password": verifier, "options": nil}},

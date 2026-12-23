@@ -36,17 +36,56 @@ const (
 	Reserved DatabaseState = "Reserved"
 	// Created: the timeline existed. It must never be created again.
 	Created DatabaseState = "Created"
+	// Deleting: the data is being removed for good.
+	Deleting DatabaseState = "Deleting"
 )
+
+// Source is where a branch starts.
+type Source struct {
+	DatabaseID string `json:"databaseID"`
+	// Time is empty for a branch of the latest state.
+	Time string `json:"time,omitempty"`
+	// TimelineID and LSN are the exact position. They are recorded before the branch is created.
+	TimelineID string `json:"timelineID,omitempty"`
+	LSN        string `json:"lsn,omitempty"`
+}
 
 type Database struct {
 	// Name is the NeonDatabase bound to this identity. Empty once that resource was deleted.
 	Name       string `json:"name,omitempty"`
 	TenantID   string `json:"tenantID"`
 	TimelineID string `json:"timelineID"`
-	// Ancestors are the timelines this one was branched from by recoveries, oldest first.
+	// Ancestors are the earlier timelines of this database that recoveries continued, oldest first.
 	Ancestors       []string      `json:"ancestors,omitempty"`
 	PostgresVersion int           `json:"postgresVersion"`
 	State           DatabaseState `json:"state"`
+	// Source is set for branches.
+	Source *Source `json:"source,omitempty"`
+	// PostgresName is the name inside PostgreSQL if it is not the databaseID. Branches keep the name of their source.
+	PostgresName string `json:"postgresName,omitempty"`
+	// Importing means that a dump still has to be imported.
+	Importing bool `json:"importing,omitempty"`
+}
+
+// Timelines returns every timeline that belongs to the database alone, newest first.
+func (d Database) Timelines() []string {
+	out := slices.Clone(d.Ancestors)
+	out = append(out, d.TimelineID)
+	slices.Reverse(out)
+	return out
+}
+
+// Dependents returns the databases that start on a timeline of the given one, or are about to.
+func (s *State) Dependents(databaseID string) []string {
+	own := s.Databases[databaseID].Timelines()
+	var out []string
+	for id, db := range s.Databases {
+		if src := db.Source; id != databaseID && src != nil && (slices.Contains(own, src.TimelineID) || src.TimelineID == "" && src.DatabaseID == databaseID) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // Operation is a takeover in progress.

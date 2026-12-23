@@ -85,12 +85,70 @@ Both fields can be exchanged on a running cluster. That restarts the storage Pod
 | Resource | Contract |
 | --- | --- |
 | NeonCluster | One storage pair shared by its databases. Immutable clusterID, endpoint, bucket, region and normalized prefix. Each volume supports an optional storageClassName. Retain PVCs by default. A lost pageserver volume is replaced automatically. |
-| NeonDatabase | One unsharded tenant, one current timeline, one writable compute and one application database named after databaseID. Immutable clusterRef, databaseID and major version. Reusing the data of a deleted resource requires `adoptExisting: true`. An optional `backup` block schedules logical dumps. |
-| NeonBranch (later) | Separate writable child timeline with an explicit parent and optional historical LSN. Defer PITR and branch lifecycle until primary recovery passes. |
+| NeonDatabase | One unsharded tenant, one current timeline, one writable compute and one application database named after databaseID. Immutable clusterRef, databaseID and major version. Reusing the data of a deleted resource requires `adoptExisting: true`. An optional `backup` block schedules logical dumps. An optional `source` starts it as a [branch, a past state or a restored dump](#branches-point-in-time-recovery-and-dumps). |
+
+### Branches, point-in-time recovery and dumps
+
+`source` says what a new database starts with. It takes effect once, when the databaseID is created, and is immutable. The original database is never changed. Check the new database, then point the application to it.
+
+```yaml
+apiVersion: neonops.sphr2k.io/v1alpha1
+kind: NeonDatabase
+metadata:
+  name: inventory-restore
+  namespace: apps
+spec:
+  clusterRef: home
+  databaseID: inventory-restore
+  postgresVersion: 16
+  authSecretRef: inventory-auth
+  deletionPolicy: Delete
+  source:
+    databaseID: inventory
+    time: "2026-12-23T10:00:00Z"
+```
+
+| `source` | Result |
+| --- | --- |
+| `databaseID` | Branch with every commit acknowledged before its creation. Shares storage with the original, so it takes seconds and no extra space until data diverges. |
+| `databaseID`, `time` | Point-in-time recovery: the same branch, but with the commits up to that moment. History reaches back 7 days, also across an earlier recovery or branch point. |
+| `databaseID`, `dumps` | Import of the newest scheduled dump in the `dumps` location, or of the newest one uploaded up to `time`. Needs no Neon data and works in a new cluster. |
+
+- A source may be a database whose NeonDatabase was deleted, because its data is retained.
+- A branch keeps the PostgreSQL database name of its source. Applications read `dbname` from the connection Secret.
+- Use the username of the source for a branch. Its tables belong to that role. The password may differ.
+- A dump is imported in a single transaction, without owners and grants, as the application user. The Service stays closed until the import has succeeded. A failed import leaves an empty database and reports `ImportFailed`. Delete the Job `<name>-import` to try again.
+
+### Deletion
+
+`deletionPolicy: Retain` is the default and keeps the data of a deleted NeonDatabase. `Delete` removes it from the pageserver, the safekeeper and object storage. This cannot be undone. The policy may be changed at any time before the deletion. Deletion waits while a branch still depends on the data. Dumps are never deleted by NeonOps. Expire them with a lifecycle rule of the bucket.
 
 Require DNS label IDs and names. Validate derived resource names before mutation. Reject ambiguous prefix components, conflicting resource ownership and duplicate IDs. Bind stable logical names to the registry independently of Kubernetes UIDs. Never silently adopt a different database on rename.
 
 Publish a ClusterIP Service named `inventory` on port 5432 and a Secret named `inventory-connection` with host, port, dbname, username and password. Use the same naming rule for other databases. Publish ready endpoints only after verifying the expected tenant and timeline via compute configuration and checking application login, database identity and a SQL probe. Block on a conflicting Service or Secret. Credential rotation needs a separate protocol and is outside this version.
+
+## Access to storage
+
+Neon's own authentication protects the storage components. NeonOps creates one Ed25519 key pair per cluster in the Secret `<cluster>-storage-keys`. The pageserver and the safekeeper hold only the public key. Every other access needs a token that NeonOps signs.
+
+| Holder | Token permits |
+| --- | --- |
+| Operator | Management of the pageserver and the safekeeper |
+| Pageserver | Reading WAL from the safekeeper |
+| Compute | Data of its own tenant. A database and its branches share a tenant. |
+
+Without a token both answer only `/v1/status`, `/metrics` and profiling, the pageserver also its API description. Neon tokens do not expire. To replace the keys, delete the Secret. All storage and compute Pods then restart once.
+
+NetworkPolicies are the second layer, and the only one for two ports without authentication, the storage broker and the internal port 3081 of a compute:
+
+| Component | Reachable from |
+| --- | --- |
+| Broker | Pageserver, safekeeper |
+| Pageserver | Data port 6400 from computes. Management port 9898 from everywhere, protected by the token. |
+| Safekeeper | Data port 5454 from computes and the pageserver. Management port 7676 from everywhere, protected by the token. |
+| Compute | PostgreSQL and port 3080, which serves metrics and rejects everything else |
+
+Prometheus can scrape `/metrics` on 9898, 7676 and 3080 without credentials.
 
 ## Bootstrap intent
 
@@ -112,7 +170,7 @@ The flag records an administrator's assertion. It cannot stop an old process. Re
 
 - A missing cluster, Secret or pending claim yields a specific waiting condition and requeue. A fresh database on an existing cluster may proceed only after cluster ownership is established.
 - Report observedGeneration, Ready, Progressing, RecoveryRequired and Degraded conditions with reason, transition time and actionable messages. Expose active request ID, epoch, logical mappings and last verified remote LSN per timeline when known. Distinguish stale evidence from a current measurement.
-- Deletion withdraws endpoints and stops owned compute before cleanup. Block cluster deletion while dependent databases are active. Retain remote data, registry entries and claims. Reuse requires explicit recovery or adoption. No implicit purge, including on GitOps prune. Namespace deletion can still destroy PVCs.
+- Deletion withdraws endpoints and stops owned compute before cleanup. Block cluster deletion while dependent databases are active. Retain remote data, registry entries and claims unless `deletionPolicy: Delete` was set. Reuse requires explicit recovery or adoption. No implicit purge, including on GitOps prune. Namespace deletion can still destroy PVCs.
 - On compatible image updates pin a tested component set, serialize changes and check readiness before routing traffic. Block unknown on-disk compatibility and major upgrades. No automatic downgrade.
 
 ## Workload lifecycle
@@ -137,4 +195,5 @@ Verify that a controller restart during an offline Job cannot start a second vol
 1. Prove create, connection and ordinary Pod replacement with real Neon binaries.
 2. Prove recovery after total local loss. Steps 1 and 2 are the release gates in [acceptance](acceptance.md).
 3. Ship scheduled logical backups to a location outside the cluster prefix. They are the only way back after losing the registry. Part of the first release.
-4. Add branch creation, isolated logical restore and optional preparation Jobs. Exclude HA, sharding, automatic failover, arbitrary hooks and scale-to-zero from the first release.
+4. Ship storage authentication, branches, point-in-time recovery, logical restore and explicit data deletion.
+5. Exclude HA, sharding, automatic failover, arbitrary hooks and scale-to-zero from the first release.

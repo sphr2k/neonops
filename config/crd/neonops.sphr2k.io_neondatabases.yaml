@@ -125,16 +125,93 @@ spec:
                 type: string
               databaseID:
                 description: DatabaseID is the stable identity in the registry and
-                  the PostgreSQL database name.
+                  the PostgreSQL database name. A branch keeps the PostgreSQL name
+                  of its source.
                 pattern: ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$
                 type: string
                 x-kubernetes-validations:
                 - message: reserved database name
                   rule: '!(self in [''postgres'',''template0'',''template1''])'
+              deletionPolicy:
+                default: Retain
+                description: DeletionPolicy decides whether deleting this resource
+                  also deletes the data. Delete cannot be undone.
+                enum:
+                - Retain
+                - Delete
+                type: string
               postgresVersion:
                 enum:
                 - 16
                 type: integer
+              source:
+                description: Source starts a new databaseID as a branch, a past state
+                  or an imported dump of another one.
+                properties:
+                  databaseID:
+                    description: |-
+                      DatabaseID of the original in the same cluster. Its NeonDatabase may be deleted.
+                      With dumps it only names the directory and may be unknown to the cluster.
+                    pattern: ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$
+                    type: string
+                  dumps:
+                    description: Dumps is the backup.storage of the original. It imports
+                      the newest dump, up to time if set, instead of branching.
+                    properties:
+                      bucket:
+                        pattern: ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$
+                        type: string
+                      credentialsEndpoint:
+                        description: CredentialsEndpoint replaces the Secret with
+                          credentials that expire.
+                        properties:
+                          audience:
+                            description: Audience of the tokens for the ServiceAccount
+                              <cluster>-storage, which NeonOps creates.
+                            minLength: 1
+                            type: string
+                          url:
+                            description: URL is loaded as it is. It names the bucket
+                              and prefix if the endpoint needs them.
+                            pattern: ^https://[^?#\s]+$
+                            type: string
+                        required:
+                        - audience
+                        - url
+                        type: object
+                      credentialsSecretRef:
+                        description: CredentialsSecretRef names a Secret with accessKeyID
+                          and secretAccessKey.
+                        minLength: 1
+                        type: string
+                      endpoint:
+                        pattern: ^https?://[A-Za-z0-9.:-]+$
+                        type: string
+                      prefix:
+                        description: Prefix ends with a slash.
+                        maxLength: 200
+                        pattern: ^([a-z0-9][a-z0-9_-]*/)+$
+                        type: string
+                      region:
+                        default: auto
+                        pattern: ^[a-z0-9-]+$
+                        type: string
+                    required:
+                    - bucket
+                    - endpoint
+                    - prefix
+                    type: object
+                    x-kubernetes-validations:
+                    - message: set either credentialsSecretRef or credentialsEndpoint
+                      rule: has(self.credentialsSecretRef) != has(self.credentialsEndpoint)
+                  time:
+                    description: Time selects a past state. Without it the latest
+                      state is used.
+                    format: date-time
+                    type: string
+                required:
+                - databaseID
+                type: object
             required:
             - authSecretRef
             - clusterRef
@@ -142,6 +219,12 @@ spec:
             - postgresVersion
             type: object
             x-kubernetes-validations:
+            - message: source is immutable
+              rule: has(self.source) == has(oldSelf.source) && (!has(self.source)
+                || self.source == oldSelf.source)
+            - message: a database cannot be a branch of itself
+              rule: '!has(self.source) || has(self.source.dumps) || self.source.databaseID
+                != self.databaseID'
             - message: clusterRef, databaseID and postgresVersion are immutable
               rule: self.clusterRef == oldSelf.clusterRef && self.databaseID == oldSelf.databaseID
                 && self.postgresVersion == oldSelf.postgresVersion

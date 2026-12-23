@@ -16,6 +16,7 @@ Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/
 | ownerID, epoch | A takeover binds a fresh installation and strictly increases the epoch |
 | databases | Stable name and ID map to tenant, timeline, major version and lifecycle state |
 | ancestors | Per database, the timelines earlier recoveries branched from |
+| source | Per branched database, the exact timeline and LSN it starts from, recorded before creation. Blocks deletion of that timeline. |
 | claims | PVC UID per storage component in the current epoch |
 | tenantGenerations | Last reserved generation per tenant, including pending attachments |
 | activeOperation | Request ID, input digest, owner, phase, exact target identities and step receipts |

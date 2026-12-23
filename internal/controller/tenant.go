@@ -11,12 +11,21 @@ import (
 
 // ensureTenant makes the pageserver serve the tenant at the latest reserved generation.
 // The pageserver is a cache, so a tenant it does not know is attached from object storage.
-func ensureTenant(ctx context.Context, ps *neon.Client, store *registry.Store, ownerID string, db registry.Database, conf neon.TenantConfig) error {
+func ensureTenant(ctx context.Context, ps *neon.Pageserver, store *registry.Store, ownerID string, db registry.Database, conf neon.TenantConfig) error {
 	tenantID := db.TenantID
 	t, err := ps.Tenant(ctx, tenantID)
 	if errors.Is(err, neon.ErrNotFound) {
-		if err := verifyRemote(ctx, store.Objects, db); err != nil {
+		st, _, err := store.Load(ctx)
+		if err != nil {
 			return err
+		}
+		// Branches share the tenant, so check all of them before attaching it.
+		for _, d := range st.Databases {
+			if d.TenantID == tenantID {
+				if err := verifyRemote(ctx, store.Objects, d); err != nil {
+					return err
+				}
+			}
 		}
 		var gen uint32
 		if _, err := store.Update(ctx, ownerID, func(st *registry.State) error { gen = st.NextGeneration(tenantID); return nil }); err != nil {
@@ -56,7 +65,7 @@ func verifyRemote(ctx context.Context, objects registry.Objects, db registry.Dat
 		return nil
 	}
 	for i, timeline := range append(slices.Clone(db.Ancestors), db.TimelineID) {
-		if err := neon.VerifyRemoteTimeline(ctx, objects, db.TenantID, timeline, i > 0); err != nil {
+		if err := neon.VerifyRemoteTimeline(ctx, objects, db.TenantID, timeline, i > 0 || db.Source != nil); err != nil {
 			return needsRecovery("RemoteDataIncomplete", "NeonDatabase %q: %v", db.Name, err)
 		}
 	}

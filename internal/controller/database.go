@@ -37,7 +37,7 @@ type DatabaseReconciler struct {
 
 func (r *DatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).For(&api.NeonDatabase{}).
-		Owns(&corev1.Pod{}).Owns(&corev1.Service{}).Owns(&batchv1.CronJob{}).
+		Owns(&corev1.Pod{}).Owns(&corev1.Service{}).Owns(&batchv1.CronJob{}).Owns(&batchv1.Job{}).
 		Watches(&api.NeonCluster{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, cl client.Object) []reconcile.Request {
 			dbs := &api.NeonDatabaseList{}
 			if err := r.List(ctx, dbs, client.InNamespace(cl.GetNamespace())); err != nil {
@@ -129,10 +129,13 @@ func (r *DatabaseReconciler) delete(ctx context.Context, db *api.NeonDatabase) (
 	} else if state != workload.Stopped {
 		return false, waiting("Stopping", "waiting for compute to terminate")
 	}
-	// The data stays. Unbinding the name makes a later reuse an explicit decision.
+	purge := db.Spec.DeletionPolicy == api.DeletionDelete
 	if db.Status.TenantID != "" {
-		_, store, st, err := r.open(ctx, db)
-		if err == nil {
+		cl, store, st, err := r.open(ctx, db)
+		if err == nil && purge {
+			err = r.purge(ctx, db, cl, store, st)
+		} else if err == nil {
+			// The data stays. Unbinding the name makes a later reuse an explicit decision.
 			_, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error {
 				if e, ok := s.Databases[db.Spec.DatabaseID]; ok && e.Name == db.Name {
 					e.Name = ""
@@ -174,7 +177,11 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 		return err
 	}
 	db.Status.TenantID, db.Status.TimelineID = entry.TenantID, entry.TimelineID
-	timeline, err := r.ensureTimeline(ctx, db, cl, store, st.OwnerID, entry)
+	s, err := r.storage(ctx, cl, store)
+	if err != nil {
+		return err
+	}
+	timeline, err := r.ensureTimeline(ctx, db, s, st.OwnerID, entry)
 	if err != nil {
 		return err
 	}
@@ -190,21 +197,35 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 	}); err != nil {
 		return err
 	}
-	pod, err := r.ensureCompute(ctx, db, cl, st.Epoch, entry, username, password)
+	dbname := postgresName(db, entry)
+	pod, err := r.ensureCompute(ctx, db, cl, st.Epoch, entry, s.keys.TenantToken(entry.TenantID), username, password)
 	if err != nil {
 		return err
 	}
 	serving := pod.Labels[labelServing] == "true"
 	if !serving {
 		// Keep the Service closed until the compute proved its identity.
-		if err := verifySQL(ctx, pod.Status.PodIP, neon.ComputePort, username, password, db.Spec.DatabaseID, entry); err != nil {
+		if err := verifySQL(ctx, pod.Status.PodIP, neon.ComputePort, username, password, dbname, entry); err != nil {
 			return waiting("VerifyingSQL", "%v", err)
+		}
+	}
+	if entry.Importing {
+		if err := r.ensureImport(ctx, db, cl, pod.Status.PodIP); err != nil {
+			return err
+		}
+		if _, err := store.Update(ctx, st.OwnerID, func(s *registry.State) error {
+			cur := s.Databases[db.Spec.DatabaseID]
+			cur.Importing = false
+			s.Databases[db.Spec.DatabaseID] = cur
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	conn := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: db.Name + "-connection", Namespace: db.Namespace}}
 	if err := apply(ctx, r.Client, db, conn, "Secret", func() {
 		conn.Data = map[string][]byte{"host": []byte(db.Name + "." + db.Namespace + ".svc"), "port": []byte("5432"),
-			"dbname": []byte(db.Spec.DatabaseID), "username": []byte(username), "password": []byte(password)}
+			"dbname": []byte(dbname), "username": []byte(username), "password": []byte(password)}
 	}); err != nil {
 		return err
 	}
@@ -216,11 +237,13 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 		}
 	}
 	// Ready promises a usable endpoint, so go through the Service like an application.
-	if err := verifySQL(ctx, db.Name+"."+db.Namespace+".svc", 5432, username, password, db.Spec.DatabaseID, entry); err != nil {
+	if err := verifySQL(ctx, db.Name+"."+db.Namespace+".svc", 5432, username, password, dbname, entry); err != nil {
 		return waiting("EndpointNotReady", "%v", err)
 	}
 	return r.ensureBackup(ctx, db, cl)
 }
+
+func portString(port int32) string { return strconv.Itoa(int(port)) }
 
 func conditionTrue(conditions []metav1.Condition, kind string) bool {
 	for _, c := range conditions {
@@ -234,14 +257,19 @@ func conditionTrue(conditions []metav1.Condition, kind string) bool {
 // bind reserves identities for a new databaseID or returns the recorded ones.
 func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, store *registry.Store, st *registry.State) (registry.Database, error) {
 	id := db.Spec.DatabaseID
-	fresh := registry.Database{Name: db.Name, TenantID: randomID(), TimelineID: randomID(), PostgresVersion: db.Spec.PostgresVersion, State: registry.Reserved}
+	tenantID, timelineID := randomID(), randomID()
 	st, err := store.Update(ctx, st.OwnerID, func(s *registry.State) error {
 		e, ok := s.Databases[id]
 		switch {
 		case !ok && db.Status.TenantID != "":
 			return needsRecovery("RegistrationMissing", "databaseID %q had data but is no longer registered", id)
 		case !ok:
-			e = fresh
+			var err error
+			if e, err = newDatabase(db, s, tenantID, timelineID); err != nil {
+				return err
+			}
+		case e.State == registry.Deleting:
+			return blocked("DataDeleting", "the deletion of databaseID %q was interrupted, delete its NeonDatabase again with deletionPolicy: Delete", id)
 		case e.PostgresVersion != db.Spec.PostgresVersion:
 			return blocked("VersionMismatch", "databaseID %q holds PostgreSQL %d data", id, e.PostgresVersion)
 		case e.Name == "" && !db.Spec.AdoptExisting:
@@ -260,21 +288,40 @@ func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, sto
 	return st.Databases[id], nil
 }
 
-func (r *DatabaseReconciler) ensureTimeline(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, store *registry.Store, ownerID string, e registry.Database) (*neon.Timeline, error) {
-	ps := pageserverClient(cl)
-	conf := neon.NewTenantConfig(cl.Spec.Volumes.Pageserver.Size.Value())
-	if err := ensureTenant(ctx, ps, store, ownerID, e, conf); err != nil {
+// storage is everything that a database needs from its cluster.
+type storage struct {
+	ps    *neon.Pageserver
+	sk    *neon.Safekeeper
+	keys  *neon.Keys
+	store *registry.Store
+	conf  neon.TenantConfig
+}
+
+func (r *DatabaseReconciler) storage(ctx context.Context, cl *api.NeonCluster, store *registry.Store) (*storage, error) {
+	keys, err := loadKeys(ctx, r.Client, cl)
+	if err != nil {
 		return nil, err
 	}
-	tl, err := ps.Timeline(ctx, e.TenantID, e.TimelineID)
+	return &storage{pageserver(cl, keys), safekeeper(cl, keys), keys, store, neon.NewTenantConfig(cl.Spec.Volumes.Pageserver.Size.Value())}, nil
+}
+
+func postgresName(db *api.NeonDatabase, e registry.Database) string {
+	if e.PostgresName != "" {
+		return e.PostgresName
+	}
+	return db.Spec.DatabaseID
+}
+
+func (r *DatabaseReconciler) ensureTimeline(ctx context.Context, db *api.NeonDatabase, s *storage, ownerID string, e registry.Database) (*neon.Timeline, error) {
+	if err := ensureTenant(ctx, s.ps, s.store, ownerID, e, s.conf); err != nil {
+		return nil, err
+	}
+	tl, err := s.ps.Timeline(ctx, e.TenantID, e.TimelineID)
 	if errors.Is(err, neon.ErrNotFound) {
 		if e.State != registry.Reserved {
 			return nil, needsRecovery("TimelineMissing", "timeline %s existed and is gone", e.TimelineID)
 		}
-		if err := ps.CreateTimeline(ctx, e.TenantID, e.TimelineID, e.PostgresVersion); err != nil {
-			return nil, waiting("CreatingTimeline", "%v", err)
-		}
-		return nil, waiting("CreatingTimeline", "timeline %s was created", e.TimelineID)
+		return nil, createTimeline(ctx, db.Spec.DatabaseID, s, ownerID, e)
 	}
 	if err != nil {
 		return nil, waiting("PageserverUnavailable", "%v", err)
@@ -284,7 +331,7 @@ func (r *DatabaseReconciler) ensureTimeline(ctx context.Context, db *api.NeonDat
 	}
 	if e.State == registry.Reserved {
 		// From here on the timeline may only be recovered, never created.
-		_, err = store.Update(ctx, ownerID, func(s *registry.State) error {
+		_, err = s.store.Update(ctx, ownerID, func(s *registry.State) error {
 			cur := s.Databases[db.Spec.DatabaseID]
 			cur.State = registry.Created
 			s.Databases[db.Spec.DatabaseID] = cur
@@ -294,10 +341,10 @@ func (r *DatabaseReconciler) ensureTimeline(ctx context.Context, db *api.NeonDat
 	return tl, err
 }
 
-func (r *DatabaseReconciler) ensureCompute(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, epoch int64, e registry.Database, username, password string) (*corev1.Pod, error) {
+func (r *DatabaseReconciler) ensureCompute(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, epoch int64, e registry.Database, token, username, password string) (*corev1.Pod, error) {
 	name := computeName(db.Name)
-	config, err := neon.Compute{Name: name, TenantID: e.TenantID, TimelineID: e.TimelineID, Database: db.Spec.DatabaseID, Username: username, Password: password,
-		PageserverHost: pageserverName(cl.Name), SafekeeperHost: safekeeperName(cl.Name)}.Config()
+	config, err := neon.Compute{Name: name, TenantID: e.TenantID, TimelineID: e.TimelineID, Database: postgresName(db, e), Username: username, Password: password,
+		PageserverHost: pageserverName(cl.Name), SafekeeperHost: safekeeperName(cl.Name), StorageToken: token}.Config()
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +352,7 @@ func (r *DatabaseReconciler) ensureCompute(ctx context.Context, db *api.NeonData
 	if err := apply(ctx, r.Client, db, secret, "Secret", func() { secret.Data = map[string][]byte{"config.json": config} }); err != nil {
 		return nil, err
 	}
-	port := strconv.Itoa(neon.ComputePort)
+	port := portString(neon.ComputePort)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: db.Namespace, Labels: map[string]string{
 			labelCluster: cl.Name, labelComponent: "compute", labelDatabase: db.Name, labelEpoch: strconv.FormatInt(epoch, 10)}},
