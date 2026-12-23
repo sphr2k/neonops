@@ -58,8 +58,9 @@ spec:
       securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: manager
-          image: ghcr.io/sphr2k/neonops:latest
-          env: [{ name: OPERATOR_IMAGE, value: ghcr.io/sphr2k/neonops:latest }]
+          # The deployment repository sets version and digest, here and in OPERATOR_IMAGE.
+          image: ghcr.io/sphr2k/neonops
+          env: [{ name: OPERATOR_IMAGE, value: ghcr.io/sphr2k/neonops }]
           ports: [{ name: upcall, containerPort: 8082 }]
           livenessProbe: { httpGet: { path: /healthz, port: 8081 } }
           readinessProbe: { tcpSocket: { port: 8082 } }

@@ -7,16 +7,16 @@ Kubernetes operator that runs self-hosted Neon Postgres on a small cluster. Comm
 ## Use
 
 ```sh
-kubectl apply -k "github.com/sphr2k/neonops/config?ref=main"
+kubectl apply -k "github.com/sphr2k/neonops/config?ref=<version>"
 ```
 
 Then apply a [NeonCluster and a NeonDatabase](docs/spec.md#user-outcome). Applications read host and credentials from the Secret `<name>-connection`. After losing the cluster, follow [bootstrap intent](docs/spec.md#bootstrap-intent).
 
-The operator image is `ghcr.io/sphr2k/neonops`, for amd64 and arm64. To pin a digest, set it in both `image` and `OPERATOR_IMAGE` of the Deployment; the operator uses its own image to upload backups.
+The operator image is `ghcr.io/sphr2k/neonops`, for amd64 and arm64. Set its version and digest in both `image` and `OPERATOR_IMAGE` of the Deployment; the operator uses its own image to upload backups.
 
 ## Develop
 
-`mise run check` runs unit tests and lint, `mise run generate` updates CRDs and RBAC, `mise run e2e` runs the release gate on kind. CI comes from [sphr2k/ci](https://github.com/sphr2k/ci) and publishes the image from `main`. The files it generated are updated with `copier update`.
+`mise run check` runs unit tests and lint, `mise run generate` updates CRDs and RBAC, `mise run e2e` runs the release gate on kind. CI and tasks come from the operator scaffold in [sphr2k/ci](https://github.com/sphr2k/ci) and are updated with `copier update`. A merge to `main` that changes the product releases a version.
 
 ## Why Neon?
 

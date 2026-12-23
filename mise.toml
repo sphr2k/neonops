@@ -9,14 +9,6 @@ ko = "0.19.1"
 gotestsum = "1.13.0"
 golangci-lint = "2.15.0"
 "github:kubernetes-sigs/controller-tools" = "0.20.1"
-
-[tasks.generate]
-run = """
-controller-gen object paths=./api/...
-controller-gen crd paths=./api/... output:crd:dir=config/crd
-controller-gen rbac:roleName=neonops paths=./internal/controller/... output:rbac:dir=config/rbac
-"""
-
 [tasks.test]
 run = "gotestsum -- -race -count=1 ./..."
 
@@ -28,9 +20,15 @@ depends = ["test", "lint"]
 
 [tasks.build]
 run = "go build -trimpath -o bin/neonops ./cmd/neonops"
-
+[tasks.generate]
+description = "Update deepcopy code, CRDs and RBAC"
+run = [
+  "controller-gen object paths=./...",
+  "controller-gen crd paths=./... output:crd:dir=config/crd",
+  "controller-gen rbac:roleName=neonops paths=./... output:rbac:dir=config/rbac",
+]
 [tasks.image]
-description = "Build the operator image into the local Docker daemon as ko.local/neonops:dev"
+description = "Build the image into the local Docker daemon as ko.local/neonops:dev"
 env = { KO_DOCKER_REPO = "ko.local/neonops" }
 run = "ko build --bare --sbom=none --platform=linux/$(go env GOARCH) --tags dev ./cmd/neonops"
 

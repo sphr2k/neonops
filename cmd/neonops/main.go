@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
-	"runtime/debug"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -31,11 +31,16 @@ const (
 	computeImage = "ghcr.io/neondatabase/compute-node-v16@sha256:b3e151661bd2ee11eb2843c8926001966cb23969227e9673c5f42fc3fbe14249"
 )
 
+// Release builds set both.
+var version, sourceRevision = "development", "unknown"
+
 func main() {
 	var err error
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "--version":
-		fmt.Println(version())
+		fmt.Println(version)
+	case len(os.Args) == 2 && os.Args[1] == "--build-info":
+		err = json.NewEncoder(os.Stdout).Encode(map[string]string{"name": "neonops", "version": version, "sourceRevision": sourceRevision})
 	case len(os.Args) > 1 && os.Args[1] == "upload":
 		err = upload(os.Args[2:])
 	default:
@@ -45,17 +50,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-func version() string {
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range info.Settings {
-			if s.Key == "vcs.revision" {
-				return s.Value
-			}
-		}
-	}
-	return "development"
 }
 
 func run() error {

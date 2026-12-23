@@ -1,7 +1,7 @@
-_commit: mise-oci/v1.0.0-108-g058dea6
+_commit: mise-oci/v1.0.0-111-ga970e6f
 _src_path: gh:sphr2k/ci
-ci_ref: 058dea65199eaf763b13b75ffc8a05a5d115b66f
+ci_ref: a970e6fa68a43b38b8734766063b76fd7191c18a
 language: go
 module: github.com/sphr2k/neonops
-profile: image
+profile: operator
 target: ./cmd/neonops
