@@ -1,0 +1,33 @@
+# Acceptance plan
+
+These are proposed tests. No NeonOps runtime has been qualified. Run destructive scenarios only in disposable clusters with isolated buckets, credentials and volume identities.
+
+## Release gate
+
+Use real pinned Neon images, a Kubernetes cluster with dynamic provisioning and an independent S3 endpoint. Run backend conformance against every advertised provider, including R2 before claiming support. Record image digests, Kubernetes and CSI versions, backend, request IDs, timings, SQL evidence and LSNs. Redact credentials.
+
+| Scenario | Required observation |
+| --- | --- |
+| GitOps bootstrap | Apply resources in reverse order, then reapply. One tenant and timeline, stable Service and usable application login. No user-authored claims. |
+| Ordinary restart | Delete a compute Pod and restart each storage Pod gracefully. Keep PVC identities, mappings and committed marker rows. No cold takeover. |
+| Storage outage | Return 403, timeout and partial listings. No initialization, replacement mapping or false recovery success. |
+| Concurrent ownership | Race two installations against an empty prefix. Exactly one registry reservation succeeds. Replaying Git from a foreign installation cannot attach. |
+| Lost response | Interrupt after intent, successful CAS, Neon attachment and receipt write in separate runs. Resume the same step or block on uncertainty. No duplicate tenant or generation allocation. |
+| Missing index | Remove one required timeline index from a fixture with two databases. No partial cold attachment, empty replacement or public endpoint. |
+| Network partition | Leave the old writer running and isolate its node from Kubernetes. Verify the replacement stays blocked without fencing. |
+| Prune and reapply | Remove a database CR. Retain its claims and remote objects. Reapplication cannot allocate a replacement identity silently. |
+| Unsupported update | Reject an incompatible version before stopping healthy workloads. |
+| Identity drift | Supply an unexpected attached generation, claim UID or input digest. Block and identify the mismatch. |
+
+## Whole-cluster recovery drill
+
+1. Create two databases. Write distinct marker rows, record each tenant and timeline ID, then capture a SQL WAL position after each commit.
+2. Wait until remote evidence covers both positions with a bounded timeout. Use no manual checkpoint. Record elapsed time separately from restore duration.
+3. Destroy the disposable cluster, including etcd, local caches, compute configuration, pageserver and safekeeper claims. Preserve only Git, external credentials and the remote prefixes. Verify the old installation is fenced.
+4. Recreate Kubernetes, install NeonOps, restore Secrets and apply the original manifests. Assert that an existing registry blocks fresh initialization. Submit the [takeover request](spec.md) with the observed prior epoch.
+5. Verify higher attachment generations, original tenant and timeline IDs, correct distinct SQL rows and successful application login. Replay the request and verify unchanged epoch and identities.
+6. Repeat with continuous writes and abrupt loss without waiting for upload. Compare acknowledged transaction markers recorded externally against the recovered set. Report missing commits and recovery duration. Fail if any marker within the claimed durable boundary is missing or the recovered history is inconsistent.
+
+## Additional gates when Jobs and branches ship
+
+Inject duplicate Job starts, interrupted imports and lost receipts. Verify that partially restored candidates cannot receive application traffic. Branch from a known LSN, diverge the parent and child, then repeat the cold drill and verify both histories. For offline maintenance record that no workload used the claim concurrently with the Job.

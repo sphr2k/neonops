@@ -1,0 +1,53 @@
+# Recovery protocol
+
+## Durability boundary
+
+A normal restart retains local WAL. A cold restore has only the remote objects available. A successful SQL commit can precede remote persistence. Never advertise zero data loss. Report the last verified recoverable LSN and the evidence time for each timeline. Report unknown when evidence is unavailable. A file listing or the age of the last checkpoint alone cannot establish an RPO.
+
+The first implementation must prove recovery through a consistent remote pageserver index and its referenced layers. Count newer archived WAL only after demonstrating continuous, valid replay through the claimed LSN on the pinned build. If the safekeeper cannot be bootstrapped consistently at that point, keep compute offline. Recovery is an integration gate, not a capability inferred from S3 support.
+
+## Registry and journal
+
+Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/`, `safekeeper/` and optional logical backups. Use one authoritative small JSON document per cluster under `control/v1/state.json`. Include the following fields.
+
+| Field | Invariant |
+| --- | --- |
+| schemaVersion, revision, clusterID | Reject unknown schema, identity mismatch or revision regression |
+| ownerID, epoch | A takeover binds a fresh installation and strictly increases the epoch |
+| databases | Stable name and ID map to tenant, timeline, major version and lifecycle state |
+| tenantGenerations | Last reserved generation per tenant, including pending attachments |
+| activeOperation | Request ID, input digest, owner, phase, exact target identities and step receipts |
+| completedRequests | Preserve replay protection across restarts and Git reapplication |
+
+Create with If-None-Match star. Update using If-Match with the ETag read for this revision. Require consistent reads, listing and conditional writes from the backend. Test them against an isolated prefix before adoption. On conflict reload and replan. On timeout read back the exact revision and payload before continuing. Reject unresolved outcomes. Store no credentials. Define a bounded journal archival policy before supporting unbounded operation history.
+
+Persist intent before an external effect. Inspect the result, persist confirmation, then advance. A process may die between any two steps. If inspection cannot distinguish success from non-execution, block with RecoveryRequired. Never expire an unresolved operation by TTL. An existing incomplete operation must be reconciled or explicitly resolved before unrelated work can start.
+
+## Three different starts
+
+| Evidence | Decision |
+| --- | --- |
+| Create, verified empty root, no prior local ownership | Conditionally reserve registry and initial identities |
+| Same installation, matching registry and known volumes | Resume interrupted work or restart using existing storage |
+| Foreign owner, lost identity, missing expected claim or inconsistent generation | Block ordinary reconciliation and request recovery |
+| Recover, fenced prior owner, matching epoch and intact remote evidence | Run the cold attachment protocol |
+| Missing state with existing runtime objects, ambiguous reads or absent required timeline | Stop without initializing or overwriting anything |
+
+### Cold attachment
+
+1. Withdraw SQL routing. Independently fence old compute, storage processes and the prior controller. For a destroyed host verify termination. For a partitioned host isolate power or access to clients and storage, including prior credentials. If exclusion cannot be established, stop. A Lease, Pod deletion, higher generation or successful CAS alone is insufficient.
+2. Validate cluster identity, request, prior epoch and registry schema. Reserve the takeover by CAS. Preserve pending intents and their source, candidate and rollback mappings. Resume a matching takeover without allocating a second epoch.
+3. Inspect **all** required remote timelines before attaching any missing tenant. Check index identity, referenced layers and recovery bounds. Use fresh claims for replacement storage. Preserve surviving claims for diagnosis. Start broker and storage components in the tested bootstrap order with application traffic disabled.
+4. For each absent tenant durably reserve a generation greater than every known prior reservation. Reject unexpected existing generations. Apply the recorded generation to the pageserver and wait through Attaching and Activating. Verify Active, actual generation and all expected timelines. After a lost response inspect first and reuse the same reservation.
+5. Establish a consistent safekeeper and pageserver WAL position. Rebuild compute configurations from recorded mappings. Start each compute in isolation, verify identity, application credentials and SQL, and record the recovery point. Never create an empty root to satisfy a missing timeline.
+6. Confirm the request durably, publish verified endpoints and project status. On interruption resume from evidence. A failed verification keeps affected endpoints closed and reports the failed step.
+
+### Finite operations
+
+Give each Job a deterministic name derived from operation and step IDs. Record the expected input digest and a durable outcome receipt. Disable automatic retry for non-repeatable operations. Duplicate execution remains possible, so enforce idempotency at the target or isolate a fresh candidate and discard ambiguous attempts. Never retry a partially imported dump against the active database. Delay Job cleanup until the receipt is durable.
+
+SQL preparation and logical backups use network access. Only offline volume work needs an exclusive PVC handoff. Stop the owner, verify termination and volume release, complete the Job, verify release again and restore the owner. A recovery compute that serves multiple steps remains a Pod for the duration.
+
+### Limits
+
+Loss of the registry and all independent backups is outside automated recovery. Object storage replication alone does not protect against accidental deletion or corruption. Protect registry history and keep independent backups. Do not apply age-based deletion rules to live Neon layers.

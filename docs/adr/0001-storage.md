@@ -1,0 +1,17 @@
+# ADR 0001 — Single storage pair with a remote registry
+
+Status: proposed
+
+## Context
+
+Small installations need to rebuild from Git, external credentials and object storage after losing every node. The [Lovable operator](https://github.com/lovablelabs/neon-operator) uses the upstream storage controller for cluster, project and branch management. That controller requires durable PostgreSQL metadata, including generations. Removing its Deployment alone would leave those callers without an implementation.
+
+## Decision
+
+Implement a dedicated reconciler for one pageserver, one safekeeper and one broker per cluster. Address the pageserver management API directly. Persist tenant identities, generation reservations and operation receipts in a conditional-write S3 registry. Keep PVCs for ordinary restarts. Require a dedicated prefix and one administrative owner.
+
+## Alternatives and consequences
+
+A full storage controller provides distributed placement and migration at the cost of a separate recovery dependency. Kubernetes status alone disappears with etcd. Inferring ownership from bucket listings cannot recover application mappings or ambiguous operations.
+
+The chosen topology accepts downtime and possible loss of recent WAL after local storage loss. It makes NeonOps responsible for fencing and version compatibility. Revisit before adding sharding, automatic failover or multiple pageservers. See [recovery](../recovery.md).

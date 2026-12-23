@@ -1,0 +1,85 @@
+# NeonOps v1alpha1 specification
+
+Status: proposed. The examples describe the intended API. The API group is provisional.
+
+## User outcome
+
+A GitOps user supplies an installed operator, a working default StorageClass, an S3-compatible bucket with an exclusive prefix and two Secrets in the workload namespace. Applying the following resources in either order must eventually produce a usable PostgreSQL endpoint. The user writes no PVCs, Pod manifests or initialization scripts.
+
+```yaml
+apiVersion: neonops.sphr2k.io/v1alpha1
+kind: NeonCluster
+metadata:
+  name: home
+  namespace: apps
+spec:
+  clusterID: home-eu-01
+  storage:
+    endpoint: https://s3.example.org
+    region: auto
+    bucket: databases
+    prefix: home-eu-01/
+    credentialsSecretRef: home-storage
+  volumes:
+    pageserver: { size: 10Gi }
+    safekeeper: { size: 5Gi }
+  bootstrap:
+    mode: Create
+    requestID: initial-01
+---
+apiVersion: neonops.sphr2k.io/v1alpha1
+kind: NeonDatabase
+metadata:
+  name: inventory
+  namespace: apps
+spec:
+  clusterRef: home
+  databaseID: inventory
+  postgresVersion: 16
+  authSecretRef: inventory-auth
+```
+
+Sizes and version illustrate the interface. A release must publish the exact Neon image digests, compatible PostgreSQL majors and tested storage backends. Reject unsupported combinations before allocating remote resources.
+
+## API contract
+
+All references are namespaced. Resolve each Secret by name in the same namespace. The storage Secret supplies `accessKeyID` and `secretAccessKey`. The user-managed auth Secret supplies `username` and `password` and must be recoverable independently of Kubernetes. Never store their values in Git, status, events or the operator registry.
+
+| Resource | Contract |
+| --- | --- |
+| NeonCluster | One storage pair shared by its databases. Immutable clusterID, endpoint, bucket, region and normalized prefix. Each volume supports an optional storageClassName. Retain PVCs by default. |
+| NeonDatabase | One unsharded tenant, one root timeline, one writable compute and one application database named after databaseID. Immutable clusterRef, databaseID and major version. |
+| NeonBranch (later) | Separate writable child timeline with an explicit parent and optional historical LSN. Defer PITR and branch lifecycle until primary recovery passes. |
+
+Require DNS label IDs and names. Validate derived resource names before mutation. Reject ambiguous prefix components, conflicting resource ownership and duplicate IDs. Bind stable logical names to the registry independently of Kubernetes UIDs. Never silently adopt a different database on rename.
+
+Publish a ClusterIP Service named `inventory` on port 5432 and a Secret named `inventory-connection` with host, port, dbname, username and password. Use the same naming rule for other databases. Publish ready endpoints only after verifying the expected tenant and timeline via compute configuration and checking application login, database identity and a SQL probe. Block on a conflicting Service or Secret. Credential rotation needs a separate protocol and is outside this version.
+
+## Bootstrap intent
+
+- **Create** permits initial creation only with a verified empty prefix and exclusive ownership. A running installation resumes its own journal on reconcile. Applying the same Git commit to a new Kubernetes installation must never imply permission to take over.
+- **Recover** consumes a unique requestID and the expected prior ownership epoch. After independently fencing the old installation, replace the bootstrap block in Git with the example below. Reapplying a completed request is a no-op on its bound installation. Another replacement requires a fresh request.
+- **Missing or conflicting evidence** blocks mutation. A missing registry next to existing data, denied access, timeouts and an empty bucket in Recover mode must never trigger initialization.
+
+```yaml
+bootstrap:
+  mode: Recover
+  requestID: rebuild-02
+  expectedEpoch: 1
+  previousOwnerFenced: true
+```
+
+The flag records an administrator's assertion. It cannot stop an old process. Restrict changes to trusted infrastructure administrators. See the [recovery protocol](recovery.md).
+
+## Lifecycle and status
+
+- A missing cluster, Secret or pending claim yields a specific waiting condition and requeue. A fresh database on an existing cluster may proceed only after cluster ownership is established.
+- Report observedGeneration, Ready, Progressing, RecoveryRequired and Degraded conditions with reason, transition time and actionable messages. Expose active request ID, epoch, logical mappings and last verified remote LSN per timeline when known. Distinguish stale evidence from a current measurement.
+- Deletion withdraws endpoints and stops owned compute before cleanup. Block cluster deletion while dependent databases are active. Retain remote data, registry entries and claims. Reuse requires explicit recovery or adoption. No implicit purge, including on GitOps prune. Namespace deletion can still destroy PVCs.
+- On compatible image updates pin a tested component set, serialize changes and check readiness before routing traffic. Block unknown on-disk compatibility and major upgrades. No automatic downgrade.
+
+## Delivery order
+
+1. Prove create, connection and ordinary Pod replacement with real Neon binaries.
+2. Prove total local loss and safe refusal cases from [acceptance](acceptance.md). Both steps are release gates.
+3. Add branch creation, isolated logical restore, backup scheduling and optional preparation Jobs. Exclude HA, sharding, automatic failover, arbitrary hooks and scale-to-zero from the first release.
