@@ -1,0 +1,67 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: neonops-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: neonops
+  namespace: neonops-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: neonops
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: neonops }
+subjects: [{ kind: ServiceAccount, name: neonops, namespace: neonops-system }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: neonops-leader-election
+  namespace: neonops-system
+rules:
+  - { apiGroups: [coordination.k8s.io], resources: [leases], verbs: [get, create, update] }
+  - { apiGroups: ["", events.k8s.io], resources: [events], verbs: [create, patch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: neonops-leader-election
+  namespace: neonops-system
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: neonops-leader-election }
+subjects: [{ kind: ServiceAccount, name: neonops, namespace: neonops-system }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neonops-upcall
+  namespace: neonops-system
+spec:
+  selector: { app: neonops }
+  ports: [{ name: upcall, port: 8082, targetPort: 8082 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neonops
+  namespace: neonops-system
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: neonops } }
+  template:
+    metadata: { labels: { app: neonops } }
+    spec:
+      serviceAccountName: neonops
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: manager
+          image: ghcr.io/sphr2k/neonops:latest
+          env: [{ name: OPERATOR_IMAGE, value: ghcr.io/sphr2k/neonops:latest }]
+          ports: [{ name: upcall, containerPort: 8082 }]
+          livenessProbe: { httpGet: { path: /healthz, port: 8081 } }
+          readinessProbe: { tcpSocket: { port: 8082 } }
+          resources: { requests: { cpu: 20m, memory: 64Mi }, limits: { memory: 256Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }

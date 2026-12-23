@@ -28,7 +28,7 @@ The operator owns lifecycle decisions. SQL traffic flows directly to compute. Th
 | Component | Kubernetes representation | Replacement rule |
 | --- | --- | --- |
 | Broker | Deployment and Service | Stateless restart |
-| Pageserver | Singleton Pod, Service, dedicated PVC | Reuse the known claim, verify attachment and generation |
+| Pageserver | Singleton Pod, Service, dedicated PVC | Reuse the known claim. Replace a lost one and attach every tenant at a higher generation. |
 | Safekeeper | Singleton Pod, Service, dedicated PVC | Preserve local WAL, block unexplained volume replacement |
 | Compute | One Pod per active timeline, stable Service | Regenerate configuration and prove previous writer stopped |
 | Recovery compute | Isolated Pod with private connectivity | Never select it through the application Service during validation |
@@ -69,7 +69,7 @@ The pageserver calls its control plane. NeonOps serves this API over a stable in
 
 The pageserver retries both calls until they succeed and serves no tenants before `re-attach` answers. A pageserver restart therefore needs a running operator and a reachable registry. Running databases continue while the operator is down, but remote deletions wait. Never use `control_plane_emergency_mode`: it attaches tenants with their last known generation and bypasses this protocol.
 
-After loss of the pageserver volume, `re-attach` alone does not restore tenants. The operator attaches them through the management API, as in [cold attachment](recovery.md#cold-attachment).
+After loss of the pageserver volume, `re-attach` alone does not restore tenants. The operator checks their remote data and attaches them through the management API. This needs no recovery request: the safekeeper keeps WAL until it is archived and the pageserver has persisted it to object storage, so the new pageserver reads the rest from there.
 
 ## Neon adapter
 

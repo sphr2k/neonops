@@ -1,0 +1,164 @@
+package v1alpha1
+
+import (
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// Condition types shared by both resources.
+const (
+	Ready            = "Ready"
+	Progressing      = "Progressing"
+	RecoveryRequired = "RecoveryRequired"
+	Degraded         = "Degraded"
+)
+
+// S3Location is an S3-compatible bucket with an exclusive prefix.
+type S3Location struct {
+	// +kubebuilder:validation:Pattern=`^https?://[A-Za-z0-9.:-]+$`
+	Endpoint string `json:"endpoint"`
+	// +kubebuilder:validation:Pattern=`^[a-z0-9-]+$`
+	// +kubebuilder:default=auto
+	Region string `json:"region,omitempty"`
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`
+	Bucket string `json:"bucket"`
+	// Prefix ends with a slash.
+	// +kubebuilder:validation:Pattern=`^([a-z0-9][a-z0-9_-]*/)+$`
+	// +kubebuilder:validation:MaxLength=200
+	Prefix string `json:"prefix"`
+	// CredentialsSecretRef names a Secret with accessKeyID and secretAccessKey.
+	// +kubebuilder:validation:MinLength=1
+	CredentialsSecretRef string `json:"credentialsSecretRef"`
+}
+
+type Volume struct {
+	Size             resource.Quantity `json:"size"`
+	StorageClassName *string           `json:"storageClassName,omitempty"`
+}
+
+type Volumes struct {
+	// Pageserver is a cache. It may be smaller than the databases.
+	// +kubebuilder:validation:XValidation:rule="quantity(string(self.size)).compareTo(quantity('1Gi')) >= 0",message="pageserver volume must be at least 1Gi"
+	Pageserver Volume `json:"pageserver"`
+	Safekeeper Volume `json:"safekeeper"`
+}
+
+type BootstrapMode string
+
+const (
+	BootstrapCreate  BootstrapMode = "Create"
+	BootstrapRecover BootstrapMode = "Recover"
+)
+
+// +kubebuilder:validation:XValidation:rule="self.mode != 'Recover' || (has(self.expectedEpoch) && has(self.previousOwnerFenced) && self.previousOwnerFenced)",message="Recover requires expectedEpoch and previousOwnerFenced: true"
+type Bootstrap struct {
+	// +kubebuilder:validation:Enum=Create;Recover
+	Mode BootstrapMode `json:"mode"`
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`
+	RequestID string `json:"requestID"`
+	// ExpectedEpoch is the epoch recorded by the installation being replaced.
+	ExpectedEpoch int64 `json:"expectedEpoch,omitempty"`
+	// PreviousOwnerFenced asserts that the old installation can no longer write.
+	PreviousOwnerFenced bool `json:"previousOwnerFenced,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="self.clusterID == oldSelf.clusterID",message="clusterID is immutable"
+// +kubebuilder:validation:XValidation:rule="self.storage.endpoint == oldSelf.storage.endpoint && self.storage.bucket == oldSelf.storage.bucket && self.storage.region == oldSelf.storage.region && self.storage.prefix == oldSelf.storage.prefix",message="storage location is immutable"
+type NeonClusterSpec struct {
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`
+	ClusterID string     `json:"clusterID"`
+	Storage   S3Location `json:"storage"`
+	Volumes   Volumes    `json:"volumes"`
+	Bootstrap Bootstrap  `json:"bootstrap"`
+}
+
+type NeonClusterStatus struct {
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Epoch is the ownership epoch recorded in the remote registry.
+	Epoch           int64  `json:"epoch,omitempty"`
+	ActiveRequestID string `json:"activeRequestID,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
+// +kubebuilder:printcolumn:name="Epoch",type=integer,JSONPath=`.status.epoch`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 40 && self.metadata.name.matches('^[a-z]([a-z0-9-]*[a-z0-9])?$')",message="name must be a DNS label of at most 40 characters"
+type NeonCluster struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              NeonClusterSpec   `json:"spec"`
+	Status            NeonClusterStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+type NeonClusterList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []NeonCluster `json:"items"`
+}
+
+// Backup schedules logical dumps. Use a location outside the cluster prefix.
+type Backup struct {
+	// Schedule is a cron expression in UTC.
+	// +kubebuilder:validation:MinLength=9
+	Schedule string     `json:"schedule"`
+	Storage  S3Location `json:"storage"`
+}
+
+// +kubebuilder:validation:XValidation:rule="self.clusterRef == oldSelf.clusterRef && self.databaseID == oldSelf.databaseID && self.postgresVersion == oldSelf.postgresVersion",message="clusterRef, databaseID and postgresVersion are immutable"
+type NeonDatabaseSpec struct {
+	// +kubebuilder:validation:MinLength=1
+	ClusterRef string `json:"clusterRef"`
+	// DatabaseID is the stable identity in the registry and the PostgreSQL database name.
+	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="!(self in ['postgres','template0','template1'])",message="reserved database name"
+	DatabaseID string `json:"databaseID"`
+	// +kubebuilder:validation:Enum=16
+	PostgresVersion int `json:"postgresVersion"`
+	// AuthSecretRef names a Secret with username and password.
+	// +kubebuilder:validation:MinLength=1
+	AuthSecretRef string `json:"authSecretRef"`
+	// AdoptExisting permits reusing the data of a deleted NeonDatabase with this databaseID.
+	AdoptExisting bool    `json:"adoptExisting,omitempty"`
+	Backup        *Backup `json:"backup,omitempty"`
+}
+
+type NeonDatabaseStatus struct {
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+	TenantID           string `json:"tenantID,omitempty"`
+	TimelineID         string `json:"timelineID,omitempty"`
+	// RecoverableLSN is the last position known to be in object storage. Later commits are lost with the local volumes.
+	RecoverableLSN string `json:"recoverableLSN,omitempty"`
+	// RecoverableLSNTime is when RecoverableLSN was measured.
+	RecoverableLSNTime *metav1.Time `json:"recoverableLSNTime,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=`.spec.clusterRef`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 40 && self.metadata.name.matches('^[a-z]([a-z0-9-]*[a-z0-9])?$')",message="name must be a DNS label of at most 40 characters"
+type NeonDatabase struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              NeonDatabaseSpec   `json:"spec"`
+	Status            NeonDatabaseStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+type NeonDatabaseList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []NeonDatabase `json:"items"`
+}

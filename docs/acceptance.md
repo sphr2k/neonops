@@ -1,6 +1,6 @@
 # Acceptance plan
 
-These are proposed tests. No NeonOps runtime has been qualified. Run destructive scenarios only in disposable clusters with isolated buckets, credentials and volume identities.
+`mise run e2e` runs the release gate on disposable kind clusters with RustFS outside Kubernetes. Run destructive scenarios only in disposable clusters with isolated buckets, credentials and volume identities.
 
 ## Release gate
 
@@ -10,6 +10,7 @@ Use real pinned Neon images, a Kubernetes cluster with dynamic provisioning and 
 | --- | --- |
 | GitOps bootstrap | Apply resources in reverse order, then reapply. One tenant and timeline, stable Service and usable application login. No user-authored claims. |
 | Ordinary restart | Delete a compute Pod and restart each storage Pod gracefully. Keep PVC identities, mappings and committed marker rows. No cold takeover. |
+| Lost cache | Delete only the pageserver claim after a commit. No commit is lost, epoch and timelines stay the same. |
 | Total loss | Pass the [recovery drill](#whole-cluster-recovery-drill) on a pageserver volume smaller than the database. |
 
 ## Safety behavior
@@ -33,7 +34,7 @@ The implementation must behave this way because each case can destroy data. Thes
 2. Wait until remote evidence covers both positions with a bounded timeout. Use no manual checkpoint. Record elapsed time separately from restore duration.
 3. Destroy the disposable cluster, including etcd, local caches, compute configuration, pageserver and safekeeper claims. Preserve only Git, external credentials and the remote prefixes. Verify the old installation is fenced.
 4. Recreate Kubernetes, install NeonOps, restore Secrets and apply the original manifests. Assert that an existing registry blocks fresh initialization. Submit the [takeover request](spec.md) with the observed prior epoch.
-5. Verify higher attachment generations, original tenant and timeline IDs, correct distinct SQL rows and successful application login. Replay the request and verify unchanged epoch and identities.
+5. Verify higher attachment generations, original tenant IDs, timelines branched from the original ones, correct distinct SQL rows and successful application login. Replay the request and verify unchanged epoch and identities. Then lose and recover the cluster a second time.
 6. Repeat with continuous writes and abrupt loss without waiting for upload. Compare acknowledged transaction markers recorded externally against the recovered set. Report missing commits and recovery duration. Fail if any marker within the claimed durable boundary is missing or the recovered history is inconsistent.
 
 ## Additional gates when Jobs and branches ship

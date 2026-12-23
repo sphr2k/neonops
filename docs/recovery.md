@@ -15,6 +15,8 @@ Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/
 | schemaVersion, revision, clusterID | Reject unknown schema, identity mismatch or revision regression |
 | ownerID, epoch | A takeover binds a fresh installation and strictly increases the epoch |
 | databases | Stable name and ID map to tenant, timeline, major version and lifecycle state |
+| ancestors | Per database, the timelines earlier recoveries branched from |
+| claims | PVC UID per storage component in the current epoch |
 | tenantGenerations | Last reserved generation per tenant, including pending attachments |
 | activeOperation | Request ID, input digest, owner, phase, exact target identities and step receipts |
 | completedRequests | Preserve replay protection across restarts and Git reapplication |
@@ -29,7 +31,8 @@ Persist intent before an external effect. Inspect the result, persist confirmati
 | --- | --- |
 | Create, verified empty root, no prior local ownership | Conditionally reserve registry and initial identities |
 | Same installation, matching registry and known volumes | Resume interrupted work or restart using existing storage |
-| Foreign owner, lost identity, missing expected claim or inconsistent generation | Block ordinary reconciliation and request recovery |
+| Same installation, only the pageserver claim is gone | Replace the cache volume and attach at a higher generation, keep epoch and timelines |
+| Foreign owner, lost identity, missing safekeeper claim or inconsistent generation | Block ordinary reconciliation and request recovery |
 | Recover, fenced prior owner, matching epoch and intact remote evidence | Run the cold attachment protocol |
 | Missing state with existing runtime objects, ambiguous reads or absent required timeline | Stop without initializing or overwriting anything |
 
@@ -38,9 +41,9 @@ Persist intent before an external effect. Inspect the result, persist confirmati
 1. Withdraw SQL routing. Independently fence old compute, storage processes and the prior controller. For a destroyed host verify termination. For a partitioned host isolate power or access to clients and storage, including prior credentials. If exclusion cannot be established, stop. A Lease, Pod deletion, higher generation or successful CAS alone is insufficient.
 2. Validate cluster identity, request, prior epoch and registry schema. Reserve the takeover by CAS. Preserve pending intents and their source, candidate and rollback mappings. Resume a matching takeover without allocating a second epoch.
 3. Inspect **all** required remote timelines before attaching any missing tenant. Check index identity, referenced layers and recovery bounds. Use fresh claims for replacement storage. Preserve surviving claims for diagnosis. Start broker and storage components in the tested bootstrap order with application traffic disabled.
-4. For each absent tenant durably reserve a generation greater than every known prior reservation. Reject unexpected existing generations. Apply the recorded generation to the pageserver and wait through Attaching and Activating. Verify Active, actual generation and all expected timelines. After a lost response inspect first and reuse the same reservation.
-5. Establish a consistent safekeeper and pageserver WAL position. Rebuild compute configurations from recorded mappings. Start each compute in isolation, verify identity, application credentials and SQL, and record the recovery point. Never create an empty root to satisfy a missing timeline.
-6. Confirm the request durably, publish verified endpoints and project status. On interruption resume from evidence. A failed verification keeps affected endpoints closed and reports the failed step.
+4. For each absent tenant durably reserve a generation greater than every known prior reservation. Reject unexpected existing generations. Apply the recorded generation to the pageserver and wait through Attaching and Activating. Verify Active, actual generation and all expected timelines. After a lost response inspect first and reuse the same reservation. Then branch every database: reserve a new timeline ID, create it from the last record of the old timeline and make it the database's timeline when the request is confirmed. The old timeline cannot be written again. After a crash under load its remote end lies inside the WAL stream, the previous record is unknown and PostgreSQL refuses to start in read-write mode. A branch may start there, and its own ID keeps new WAL apart from the archived WAL of the lost safekeeper.
+5. Confirm the request durably once every database has an active branch. On interruption resume from evidence. Never create an empty root to satisfy a missing timeline.
+6. Rebuild compute configurations from the recorded mappings. Verify identity, application credentials and SQL on each compute, then open its Service. A failed verification keeps that endpoint closed and reports the failed step.
 
 ### Finite operations
 

@@ -1,0 +1,21 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-caller-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  go:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    uses: sphr2k/ci/.github/workflows/go-oci.yml@058dea65199eaf763b13b75ffc8a05a5d115b66f
+
+    with:
+      target: ./cmd/neonops

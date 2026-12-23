@@ -16,4 +16,6 @@ A full storage controller provides distributed placement and migration at the co
 
 Serving the upcalls makes the operator a dependency of every pageserver start. The pageserver's emergency mode avoids that dependency but skips generation safety, so it is rejected.
 
+One safekeeper serves the homelab profile and is the only reason a lost local volume can cost commits. A production profile with three safekeepers on separate nodes is planned. It needs peer refill of a replaced member before that member votes again. Rebuilding a safekeeper from the WAL archive in object storage was rejected: Neon has no ready procedure for it, and at low write rates the pageserver persists sooner than partial segments are archived.
+
 The chosen topology accepts downtime and possible loss of recent WAL after local storage loss. It makes NeonOps responsible for fencing and version compatibility. Revisit before adding sharding, automatic failover or multiple pageservers. See [recovery](../recovery.md).
