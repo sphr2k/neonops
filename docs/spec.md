@@ -62,6 +62,26 @@ Sizes illustrate the interface. The pageserver size sets the cache, not the data
 
 All references are namespaced. Resolve each Secret by name in the same namespace. The storage Secret supplies `accessKeyID` and `secretAccessKey`. The user-managed auth Secret supplies `username` and `password` and must be recoverable independently of Kubernetes. Never store their values in Git, status, events or the operator registry.
 
+### Short-lived storage credentials
+
+Replace `credentialsSecretRef` with `credentialsEndpoint` to run without a stored S3 key:
+
+```yaml
+  storage:
+    endpoint: https://ACCOUNT.r2.cloudflarestorage.com
+    bucket: databases
+    prefix: neon/home-01/
+    credentialsEndpoint:
+      url: https://FORGE/v1/sts/cloudflare/r2/databases/neon/home-01/
+      audience: forge
+```
+
+The endpoint speaks [AWS container credentials](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html): a GET with the Kubernetes token as `Authorization` returns credentials with an expiry. NeonOps loads the URL as it is. The pageserver, the safekeeper, the backup Job and the operator load and renew credentials themselves, without restarts.
+
+NeonOps creates the ServiceAccount `<cluster>-storage`. Grant `system:serviceaccount:NAMESPACE:CLUSTER-storage` read, write, delete, list and multipart access to the prefix. Backups use the same identity. When the endpoint is down while credentials expire, storage access fails until it is back. Acknowledged commits stay on the safekeeper.
+
+Both fields can be exchanged on a running cluster. That restarts the storage Pods once.
+
 | Resource | Contract |
 | --- | --- |
 | NeonCluster | One storage pair shared by its databases. Immutable clusterID, endpoint, bucket, region and normalized prefix. Each volume supports an optional storageClassName. Retain PVCs by default. A lost pageserver volume is replaced automatically. |

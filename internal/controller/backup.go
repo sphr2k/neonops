@@ -28,6 +28,11 @@ func (r *DatabaseReconciler) ensureBackup(ctx context.Context, db *api.NeonDatab
 	if to.Endpoint == own.Endpoint && to.Bucket == own.Bucket && (strings.HasPrefix(to.Prefix, own.Prefix) || strings.HasPrefix(own.Prefix, to.Prefix)) {
 		return blocked("BackupLocation", "backups must not share the cluster prefix")
 	}
+	if to.CredentialsEndpoint != nil {
+		if err := ensureStorageAccount(ctx, r.Client, cl); err != nil {
+			return err
+		}
+	}
 	conn := func(env, key string) corev1.EnvVar {
 		return corev1.EnvVar{Name: env, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: db.Name + "-connection"}, Key: key}}}
@@ -37,8 +42,7 @@ func (r *DatabaseReconciler) ensureBackup(ctx context.Context, db *api.NeonDatab
 		Command: []string{"/usr/local/bin/pg_dump", "--format=custom", "--file=/work/dump"},
 		Env:     []corev1.EnvVar{conn("PGHOST", "host"), conn("PGPORT", "port"), conn("PGDATABASE", "dbname"), conn("PGUSER", "username"), conn("PGPASSWORD", "password")}}
 	upload := corev1.Container{Name: "upload", Image: r.Config.Images.Operator, VolumeMounts: mounts,
-		Args: []string{"upload", "--file=/work/dump", "--endpoint=" + to.Endpoint, "--region=" + to.Region, "--bucket=" + to.Bucket, "--prefix=" + to.Prefix + db.Spec.DatabaseID + "/"},
-		Env:  awsEnv(to.CredentialsSecretRef)}
+		Args: []string{"upload", "--file=/work/dump", "--endpoint=" + to.Endpoint, "--region=" + to.Region, "--bucket=" + to.Bucket, "--prefix=" + to.Prefix + db.Spec.DatabaseID + "/"}}
 	return apply(ctx, r.Client, db, job, "CronJob", func() {
 		job.Spec.Schedule, job.Spec.TimeZone = db.Spec.Backup.Schedule, new("Etc/UTC")
 		job.Spec.ConcurrencyPolicy = batchv1.ForbidConcurrent
@@ -47,6 +51,9 @@ func (r *DatabaseReconciler) ensureBackup(ctx context.Context, db *api.NeonDatab
 		pod.RestartPolicy, pod.AutomountServiceAccountToken = corev1.RestartPolicyNever, new(false)
 		pod.SecurityContext = &corev1.PodSecurityContext{RunAsUser: new(int64(1000)), RunAsGroup: new(int64(1000)), FSGroup: new(int64(1000)), RunAsNonRoot: new(true)}
 		pod.Volumes = []corev1.Volume{{Name: "work", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+		pod.ServiceAccountName = ""
+		mountCredentials(pod, &upload, cl.Name, to)
+		pod.DeprecatedServiceAccount = pod.ServiceAccountName
 		pod.InitContainers = []corev1.Container{dump}
 		pod.Containers = []corev1.Container{upload}
 	})

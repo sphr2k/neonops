@@ -73,6 +73,24 @@ spec:
                       bucket:
                         pattern: ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$
                         type: string
+                      credentialsEndpoint:
+                        description: CredentialsEndpoint replaces the Secret with
+                          credentials that expire.
+                        properties:
+                          audience:
+                            description: Audience of the tokens for the ServiceAccount
+                              <cluster>-storage, which NeonOps creates.
+                            minLength: 1
+                            type: string
+                          url:
+                            description: URL is loaded as it is. It names the bucket
+                              and prefix if the endpoint needs them.
+                            pattern: ^https://[^?#\s]+$
+                            type: string
+                        required:
+                        - audience
+                        - url
+                        type: object
                       credentialsSecretRef:
                         description: CredentialsSecretRef names a Secret with accessKeyID
                           and secretAccessKey.
@@ -92,10 +110,12 @@ spec:
                         type: string
                     required:
                     - bucket
-                    - credentialsSecretRef
                     - endpoint
                     - prefix
                     type: object
+                    x-kubernetes-validations:
+                    - message: set either credentialsSecretRef or credentialsEndpoint
+                      rule: has(self.credentialsSecretRef) != has(self.credentialsEndpoint)
                 required:
                 - schedule
                 - storage

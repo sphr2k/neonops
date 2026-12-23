@@ -24,7 +24,7 @@ func LookupCluster(ctx context.Context, c client.Client, cfg Config, key types.N
 	if inst == nil {
 		return nil, fmt.Errorf("cluster %s has no installation", key)
 	}
-	s3, err := s3Config(ctx, c, key.Namespace, cl.Spec.Storage)
+	s3, err := s3Config(ctx, c, cl)
 	if err != nil {
 		return nil, err
 	}

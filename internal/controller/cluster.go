@@ -27,6 +27,8 @@ import (
 // +kubebuilder:rbac:groups="",resources=pods;services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;update;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;create;update
+// +kubebuilder:rbac:groups="",resources=serviceaccounts/token,verbs=create
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;delete
 
@@ -82,7 +84,12 @@ func (c Config) store(cfg registry.S3Config, clusterID string) *registry.Store {
 }
 
 func (r *ClusterReconciler) reconcile(ctx context.Context, cl *api.NeonCluster) error {
-	cfg, err := s3Config(ctx, r.Client, cl.Namespace, cl.Spec.Storage)
+	if cl.Spec.Storage.CredentialsEndpoint != nil {
+		if err := ensureStorageAccount(ctx, r.Client, cl); err != nil {
+			return err
+		}
+	}
+	cfg, err := s3Config(ctx, r.Client, cl)
 	if err != nil {
 		return err
 	}
@@ -288,22 +295,33 @@ func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonClust
 		return err
 	}
 
-	creds := digest(cfg.AccessKeyID, cfg.SecretAccessKey)
+	// Pods read a Secret only when they start. Credentials from an endpoint renew themselves.
+	creds := ""
+	if cl.Spec.Storage.CredentialsEndpoint == nil {
+		v, err := cfg.Credentials.Retrieve(ctx)
+		if err != nil {
+			return err
+		}
+		creds = digest(v.AccessKeyID, v.SecretAccessKey)
+	}
 	pod := func(component string, port int32, path string, c corev1.Container) *corev1.Pod {
 		l := labels(component)
 		l[labelEpoch] = strconv.FormatInt(st.Epoch, 10)
-		c.Name, c.Image, c.Env = component, r.Config.Images.Storage, awsEnv(cl.Spec.Storage.CredentialsSecretRef)
+		c.Name, c.Image = component, r.Config.Images.Storage
 		c.ReadinessProbe = &corev1.Probe{PeriodSeconds: 3, ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: path, Port: intstr.FromInt32(port)}}}
 		c.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m"), corev1.ResourceMemory: resource.MustParse("192Mi")}
-		return &corev1.Pod{
+		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: cl.Name + "-" + component, Namespace: cl.Namespace, Labels: l},
 			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{c}, AutomountServiceAccountToken: new(false), EnableServiceLinks: new(false),
+				AutomountServiceAccountToken: new(false), EnableServiceLinks: new(false),
 				SecurityContext: &corev1.PodSecurityContext{RunAsUser: new(int64(1000)), RunAsGroup: new(int64(1000)), FSGroup: new(int64(1000)), RunAsNonRoot: new(true)},
 				Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 					ClaimName: fmt.Sprintf("%s-%s-%d", cl.Name, component, st.Epoch)}}}},
 			},
 		}
+		mountCredentials(&p.Spec, &c, cl.Name, cl.Spec.Storage)
+		p.Spec.Containers = []corev1.Container{c}
+		return p
 	}
 
 	// One component at a time, so an image change never replaces both at once.
