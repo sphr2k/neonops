@@ -37,8 +37,9 @@ type Timeline struct {
 	TenantID   string `json:"tenant_id"`
 	TimelineID string `json:"timeline_id"`
 	// State is a string or, for broken timelines, an object.
-	State               json.RawMessage `json:"state"`
-	RemoteConsistentLSN string          `json:"remote_consistent_lsn"`
+	State json.RawMessage `json:"state"`
+	// The confirmed position. The plain remote_consistent_lsn is unconfirmed, and 0/0 after a restart until the next upload.
+	RemoteConsistentLSN string `json:"remote_consistent_lsn_visible"`
 }
 
 func (t *Timeline) Active() bool { return string(t.State) == `"Active"` }
