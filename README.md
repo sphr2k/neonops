@@ -43,6 +43,7 @@ The first release targets one pageserver, one safekeeper and one writable comput
 2. [Manage singleton Pods and PVCs directly](docs/adr/0002-workloads.md)
 3. [Journal operations and require explicit takeover](docs/adr/0003-recovery.md)
 4. [One phase for people, one condition per question](docs/adr/0004-status.md)
+5. [Create users through SQL as members of two groups](docs/adr/0005-users.md)
 
 ## License
 
