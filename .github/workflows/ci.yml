@@ -18,7 +18,7 @@ jobs:
   plan:
     permissions:
       contents: write
-    uses: sphr2k/ci/.github/workflows/release-plan.yml@940e3629f6ac4a94065e127f8a8b48cb44e79b5a
+    uses: sphr2k/ci/.github/workflows/release-plan.yml@5c8017cd8625fe8946116e09be5d4ce974181a01
     with:
       approve-v1: ${{ inputs.approve_v1 == true }}
       # A merge that changes one of these paths releases a version. A new ci pin alone does not.
@@ -35,7 +35,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
-    uses: sphr2k/ci/.github/workflows/go-oci.yml@940e3629f6ac4a94065e127f8a8b48cb44e79b5a
+    uses: sphr2k/ci/.github/workflows/go-oci.yml@5c8017cd8625fe8946116e09be5d4ce974181a01
     with:
       target: ./cmd/neonops
       coordinated-release: true
@@ -51,7 +51,7 @@ jobs:
       contents: write
       packages: write
       id-token: write
-    uses: sphr2k/ci/.github/workflows/release-finalize.yml@940e3629f6ac4a94065e127f8a8b48cb44e79b5a
+    uses: sphr2k/ci/.github/workflows/release-finalize.yml@5c8017cd8625fe8946116e09be5d4ce974181a01
     with:
       binary: neonops
       artifacts: runtime
