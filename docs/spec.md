@@ -143,7 +143,7 @@ spec:
 - Access covers every schema of the owner, including tables the owner creates later. It does not cover objects of other roles. Anything finer belongs in the migrations of the application.
 - Adding, changing and removing a user needs no restart. A new password applies within about a minute.
 - Removing a user closes its sessions and drops the role. Objects it owns pass to the owner. No data is deleted.
-- NeonOps manages the roles `neonops_readonly` and `neonops_readwrite` and their members, and no other role. A user whose name belongs to another role reports `UserConflict`.
+- NeonOps manages the roles `neonops_readonly` and `neonops_readwrite` and their members, and no other role. Do not grant them to a role of a migration, it would be removed as an undeclared user. A user whose name belongs to another role reports `UserConflict`.
 - A branch inherits the logins of its source, with their passwords. Before the Service opens, NeonOps removes every managed user that the new database does not declare or whose Secret is missing. Roles from migrations stay as they are.
 - After the import of a dump the users are created again.
 
