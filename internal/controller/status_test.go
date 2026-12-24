@@ -31,6 +31,7 @@ func TestSummarize(t *testing.T) {
 		"ready":    {nil, false, []metav1.Condition{{Type: api.LastBackupSucceeded, Status: metav1.ConditionUnknown}}, api.PhaseReady, "Reconciled", ""},
 		"degraded": {nil, false, []metav1.Condition{archiving}, api.PhaseDegraded, "ArchivingLate", "archiving: late"},
 		"both":     {nil, false, []metav1.Condition{archiving, backup}, api.PhaseDegraded, "DumpFailed", "backup: Job x failed; archiving: late"},
+		"users":    {nil, false, []metav1.Condition{{Type: api.UsersReady, Status: metav1.ConditionFalse, Reason: "UserConflict", Message: "a: b"}}, api.PhaseDegraded, "UserConflict", "users: a: b"},
 		"error":    {blocked("A", "b"), false, []metav1.Condition{backup}, api.PhaseBlocked, "A", "b"},
 		"deleting": {needsRecovery("A", "b"), true, nil, api.PhaseDeleting, "A", "b"},
 		"claim":    {&workload.ClaimError{Name: "c", Problem: "is missing"}, false, nil, api.PhaseRecoveryRequired, "ClaimLost", `claim "c" is missing`},

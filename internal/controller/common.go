@@ -119,6 +119,7 @@ func setCondition(conditions *[]metav1.Condition, generation int64, kind string,
 
 // sideConditions degrade a working database without touching Ready.
 var sideConditions = []struct{ kind, prefix string }{
+	{api.UsersReady, "users: "},
 	{api.LastBackupSucceeded, "backup: "},
 	{api.ContinuousArchiving, "archiving: "},
 }

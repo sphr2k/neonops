@@ -60,7 +60,7 @@ Sizes illustrate the interface. The pageserver size sets the cache, not the data
 
 ## API contract
 
-All references are namespaced. Resolve each Secret by name in the same namespace. The storage Secret supplies `accessKeyID` and `secretAccessKey`. The user-managed auth Secret supplies `username` and `password` and must be recoverable independently of Kubernetes. Never store their values in Git, status, events or the operator registry.
+All references are namespaced. Resolve each Secret by name in the same namespace. The storage Secret supplies `accessKeyID` and `secretAccessKey`. The user-managed auth Secret supplies `username` and `password` and must be recoverable independently of Kubernetes. Never store their values in Git, status, events or the operator registry. The registry records only the username of the owner.
 
 ### Short-lived storage credentials
 

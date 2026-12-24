@@ -189,11 +189,11 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 		return err
 	}
 	username, password := auth[0], auth[1]
-	if !usernamePattern.MatchString(username) || reservedUsers[username] || strings.HasPrefix(username, "pg_") {
+	if !usernamePattern.MatchString(username) || reservedUsers[username] || strings.HasPrefix(username, "pg_") || strings.HasPrefix(username, "neonops_") {
 		return blocked("InvalidUsername", "username in Secret %q is reserved or has characters other than a-z, 0-9 and _", db.Spec.AuthSecretRef)
 	}
 
-	entry, err := r.bind(ctx, db, store, st)
+	entry, err := r.bind(ctx, db, store, st, username)
 	if err != nil {
 		return err
 	}
@@ -241,12 +241,18 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 	}
 	conn := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: connectionName(db), Namespace: db.Namespace}}
 	if err := apply(ctx, r.Client, db, conn, "Secret", func() {
-		conn.Data = map[string][]byte{"host": []byte(serviceHost(db)), "port": []byte("5432"),
-			"dbname": []byte(dbname), "username": []byte(username), "password": []byte(password)}
+		conn.Data = connectionData(db, dbname, username, password)
 	}); err != nil {
 		return err
 	}
 	db.Status.Connection = &api.Connection{Host: serviceHost(db), Port: 5432, Database: dbname, SecretName: conn.Name}
+	at := endpoint{serviceHost(db), 5432, dbname}
+	if !serving {
+		at.host, at.port = pod.Status.PodIP, neon.ComputePort
+	}
+	if err := r.ensureUsers(ctx, db, at, username, password, serving); err != nil {
+		return err
+	}
 	if !serving {
 		patch := client.MergeFrom(pod.DeepCopy())
 		pod.Labels[labelServing] = "true"
@@ -259,6 +265,11 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 
 func serviceHost(db *api.NeonDatabase) string    { return db.Name + "." + db.Namespace + ".svc" }
 func connectionName(db *api.NeonDatabase) string { return db.Name + "-connection" }
+
+func connectionData(db *api.NeonDatabase, dbname, username, password string) map[string][]byte {
+	return map[string][]byte{"host": []byte(serviceHost(db)), "port": []byte("5432"),
+		"dbname": []byte(dbname), "username": []byte(username), "password": []byte(password)}
+}
 
 // observeEndpoint logs in through the Service like an application. It relies only on Kubernetes,
 // so it also works after a reconcile that stopped early.
@@ -311,7 +322,7 @@ func conditionTrue(conditions []metav1.Condition, kind string) bool {
 }
 
 // bind reserves identities for a new databaseID or returns the recorded ones.
-func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, store *registry.Store, st *registry.State) (registry.Database, error) {
+func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, store *registry.Store, st *registry.State, username string) (registry.Database, error) {
 	id := db.Spec.DatabaseID
 	tenantID, timelineID := randomID(), randomID()
 	st, err := store.Update(ctx, st.OwnerID, func(s *registry.State) error {
@@ -334,6 +345,12 @@ func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, sto
 			e.Name = db.Name
 		case e.Name != db.Name:
 			return blocked("DatabaseIDInUse", "databaseID %q is bound to NeonDatabase %q, choose another one", id, e.Name)
+		}
+		if e.Owner == "" {
+			e.Owner = username
+		}
+		if e.Owner != username {
+			return blocked("OwnerMismatch", "the tables belong to another username than the one in Secret %q, which cannot change; restore the original username there", db.Spec.AuthSecretRef)
 		}
 		s.Databases[id] = e
 		return nil
@@ -436,30 +453,44 @@ func (r *DatabaseReconciler) ensureCompute(ctx context.Context, db *api.NeonData
 	return live, nil
 }
 
+// endpoint is a PostgreSQL database behind the Service or on the Pod itself.
+type endpoint struct {
+	host     string
+	port     uint16
+	database string
+}
+
+func (e endpoint) connect(ctx context.Context, username, password string) (*pgx.Conn, error) {
+	cfg, err := pgx.ParseConfig("sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = e.host, e.port, username, password, e.database
+	return pgx.ConnectConfig(ctx, cfg)
+}
+
+// failed describes an error without usernames and SQL text.
+func (e endpoint) failed(err error) error {
+	if refused := (*pgconn.PgError)(nil); errors.As(err, &refused) {
+		return fmt.Errorf("PostgreSQL at %s refused the login or query with SQLSTATE %s", e.host, refused.Code)
+	}
+	return fmt.Errorf("PostgreSQL at %s: %s", e.host, neterr.Cause(err))
+}
+
 // verifySQL logs in as the application and checks that the endpoint serves the recorded timeline.
 // It returns the end of the WAL. Its errors contain no username.
 func verifySQL(ctx context.Context, host string, port uint16, username, password, database, tenantID, timelineID string) (neon.LSN, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cfg, err := pgx.ParseConfig("sslmode=disable")
+	at := endpoint{host, port, database}
+	conn, err := at.connect(ctx, username, password)
 	if err != nil {
-		return 0, err
-	}
-	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = host, port, username, password, database
-	failed := func(err error) error {
-		if refused := (*pgconn.PgError)(nil); errors.As(err, &refused) {
-			return fmt.Errorf("PostgreSQL at %s refused the login or query with SQLSTATE %s", host, refused.Code)
-		}
-		return fmt.Errorf("PostgreSQL at %s: %s", host, neterr.Cause(err))
-	}
-	conn, err := pgx.ConnectConfig(ctx, cfg)
-	if err != nil {
-		return 0, failed(err)
+		return 0, at.failed(err)
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
 	var name, tenant, timeline, end string
 	if err := conn.QueryRow(ctx, "select current_database(), current_setting('neon.tenant_id'), current_setting('neon.timeline_id'), pg_current_wal_flush_lsn()::text").Scan(&name, &tenant, &timeline, &end); err != nil {
-		return 0, failed(err)
+		return 0, at.failed(err)
 	}
 	if name != database || tenant != tenantID || timeline != timelineID {
 		return 0, fmt.Errorf("endpoint serves %s on %s/%s", name, tenant, timeline)

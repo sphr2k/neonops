@@ -61,7 +61,8 @@ spec:
                   with this databaseID.
                 type: boolean
               authSecretRef:
-                description: AuthSecretRef names a Secret with username and password.
+                description: AuthSecretRef names a Secret with username and password
+                  of the owner. The username cannot change.
                 minLength: 1
                 type: string
               backup:
@@ -218,6 +219,39 @@ spec:
                 required:
                 - databaseID
                 type: object
+              users:
+                description: Users can read, or read and write, but not change tables.
+                  Each one gets a Secret <name>-connection-<user>.
+                items:
+                  description: User is an additional login that only works with data.
+                  properties:
+                    access:
+                      enum:
+                      - ReadOnly
+                      - ReadWrite
+                      type: string
+                    name:
+                      description: Name is the PostgreSQL role.
+                      maxLength: 40
+                      pattern: ^[a-z]([a-z0-9-]*[a-z0-9])?$
+                      type: string
+                      x-kubernetes-validations:
+                      - message: reserved user name
+                        rule: '!(self in [''postgres'',''public'',''none''])'
+                    passwordSecretRef:
+                      description: PasswordSecretRef names a Secret with password.
+                      minLength: 1
+                      type: string
+                  required:
+                  - access
+                  - name
+                  - passwordSecretRef
+                  type: object
+                maxItems: 100
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
             required:
             - authSecretRef
             - clusterRef
@@ -363,6 +397,27 @@ spec:
                 type: string
               timelineID:
                 type: string
+              users:
+                items:
+                  properties:
+                    message:
+                      type: string
+                    name:
+                      type: string
+                    ready:
+                      type: boolean
+                    secretName:
+                      description: SecretName is where applications read the connection
+                        of this user.
+                      type: string
+                  required:
+                  - name
+                  - ready
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
             type: object
         required:
         - spec

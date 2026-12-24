@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Release gate on disposable kind clusters: create, access, ordinary restart, branch,
-point in time, dump, deletion, total loss.
+"""Release gate on disposable kind clusters: create, access, ordinary restart, users,
+branch, point in time, dump, deletion, total loss.
 
 RustFS runs outside Kubernetes and is all that survives the loss. The pageserver
 volume is a 1 GiB filesystem, smaller than the database."""
-import json, os, subprocess, sys, tempfile, time
+import base64, json, os, subprocess, sys, tempfile, time
 from datetime import datetime
 
 NAME, S3, NET = "neonops-e2e", "neonops-e2e-s3", "kind"
@@ -55,11 +55,41 @@ def reason(kind, name, want): wait(f"{name} {want}", lambda: (ready(kind, name)[
 BRANCHES = ("copy", "leaf", "past", "older")  # They keep the PostgreSQL name of inventory.
 
 
-def psql_cmd(db):
-    return ["kubectl", "-n", "apps", "exec", "-i", f"{db}-compute", "--", "env", "PGPASSWORD=s3cret-" + db, "psql", "-h", db, "-U", "app", "-d", "inventory" if db in BRANCHES else db, "-qAtX", "-v", "ON_ERROR_STOP=1"]
+PASSWORDS = {}  # Of owners, where they were changed.
+READER, WRITER = ({"name": n, "access": a, "passwordSecretRef": n} for n, a in (("reader", "ReadOnly"), ("writer", "ReadWrite")))
+
+
+def password(db): return PASSWORDS.get(db, "s3cret-" + db)
+
+
+def psql_cmd(db, user="app", pw=None):
+    return ["kubectl", "-n", "apps", "exec", "-i", f"{db}-compute", "--", "env", "PGPASSWORD=" + (pw or password(db)), "psql", "-h", db, "-U", user, "-d", "inventory" if db in BRANCHES else db, "-qAtX", "-v", "ON_ERROR_STOP=1"]
 
 
 def sql(db, q): return sh(*psql_cmd(db), "-c", q)
+
+
+def as_user(db, user, q):
+    """Logs in with what the operator published."""
+    c = {f: base64.b64decode(v).decode() for f, v in get("secret", f"{db}-connection-{user}")["data"].items()}
+    assert c["host"] == f"{db}.apps.svc" and c["username"] == user, c
+    return sh(*psql_cmd(db, user, c["password"]), "-c", q)
+
+
+def refused(why, f, *a):
+    try: f(*a)
+    except RuntimeError as e: assert why in str(e), e
+    else: raise AssertionError(f"{a} was accepted")
+
+
+def login(db, user, pw): return sh(*psql_cmd(db, user, pw), "-c", "select 1")
+
+
+def users_ready(db, want="True"):
+    o = get("neondatabase", db); c = next((c for c in o["status"]["conditions"] if c["type"] == "UsersReady"), {})
+    return c.get("status") == want and c["observedGeneration"] == o["metadata"]["generation"], o["status"]
+
+
 def lsn(s): a, b = s.split("/"); return (int(a, 16) << 32) + int(b, 16)
 def secret(name, **data): return {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name}, "stringData": data}
 
@@ -78,7 +108,7 @@ def database(name, **spec):
             "spec": {"clusterRef": "home", "databaseID": name, "postgresVersion": 16, "authSecretRef": f"{name}-auth", **spec}}
 
 
-SECRETS = lambda: [secret("s3", accessKeyID="e2e", secretAccessKey="e2e-password"), *(secret(f"{d}-auth", username="app", password=f"s3cret-{d}") for d in ("inventory", "orders", "restored", *BRANCHES))]
+SECRETS = lambda: [secret("s3", accessKeyID="e2e", secretAccessKey="e2e-password"), *(secret(f"{d}-auth", username="app", password=password(d)) for d in ("inventory", "orders", "restored", *BRANCHES)), secret("reader", password="reader-2"), secret("writer", password="writer-1")]
 CREATE = {"mode": "Create", "requestID": "initial-01"}
 
 
@@ -174,6 +204,29 @@ try:
     assert claims == k("get", "pvc", "-o", "jsonpath={.items[*].metadata.uid}")
     assert ids == {d: get("neondatabase", d)["status"]["timelineID"] for d in ids} and get("neoncluster", "home")["status"]["epoch"] == 1
 
+    log("Users")
+    pod = get("pod", "inventory-compute")["metadata"]["uid"]
+    apply(secret("reader", password="reader-1"), database("inventory", users=[READER, WRITER])); wait("users", lambda: users_ready("inventory"))
+    sql("inventory", "create schema app; create table app.later(id serial, v text)")
+    for t in ("marker", "app.later"):
+        as_user("inventory", "reader", f"select * from {t}"); as_user("inventory", "writer", f"insert into {t}(v) values('w'); update {t} set v = 'x' where v = 'w'; delete from {t} where v = 'x'")
+        for u, q in (("reader", f"insert into {t}(v) values('w')"), ("reader", f"delete from {t}"), ("writer", f"truncate {t}"), ("writer", f"alter table {t} add w int")): refused("must be owner" if "alter" in q else "permission denied", as_user, "inventory", u, q)
+    for u, q in (("reader", "select nextval('app.later_id_seq')"), ("reader", "create table w()"), ("writer", "create table w()"), ("writer", "create table app.w()")): refused("permission denied", as_user, "inventory", u, q)
+    apply(database("inventory", users=[READER | {"access": "ReadWrite"}, WRITER | {"access": "ReadOnly"}])); wait("changed access", lambda: users_ready("inventory"))
+    as_user("inventory", "reader", "insert into app.later(v) values('kept')"); refused("permission denied", as_user, "inventory", "writer", "delete from app.later")
+    apply(secret("reader", password="reader-2"), database("inventory", users=[READER, READER | {"name": "app"}, WRITER | {"name": "late", "passwordSecretRef": "late"}]))
+    wait("broken users", lambda: users_ready("inventory", "False")); st = status("neondatabase", "inventory"); log(" ", st["message"])
+    assert st["phase"] == "Degraded" and ready("neondatabase", "inventory")[0] and [u["ready"] for u in st["users"]] == [True, False, False] and st["message"].startswith("users: app: ") and 'late: waiting for Secret "late"' in st["message"], st
+    refused("authentication failed", login, "inventory", "writer", "writer-1"); assert not k("get", "secret", "inventory-connection-writer", "--ignore-not-found")
+    login("inventory", "reader", "reader-2"); refused("authentication failed", login, "inventory", "reader", "reader-1"); refused("permission denied", as_user, "inventory", "reader", "delete from app.later")
+    apply(database("inventory", users=[READER, WRITER])); wait("users", lambda: users_ready("inventory")); apply(secret("reader", password="reader-3"))
+    wait("new password", lambda: login("inventory", "reader", "reader-3") == "1", 120); refused("authentication failed", login, "inventory", "reader", "reader-2"); apply(*SECRETS())
+    assert as_user("inventory", "writer", "select v from app.later") == "kept" and pod == get("pod", "inventory-compute")["metadata"]["uid"]; log("  ok, without a restart")
+    PASSWORDS["inventory"] = "changed"; apply(*SECRETS()); wait("new owner password", lambda: sql("inventory", "select 1") == "1"); refused("authentication failed", login, "inventory", "app", "s3cret-inventory")
+    apply(secret("inventory-auth", username="intruder", password="changed")); reason("neondatabase", "inventory", "OwnerMismatch"); st = status("neondatabase", "inventory")
+    assert st["phase"] == "Blocked" and "intruder" not in json.dumps(st) and condition("neondatabase", "inventory", "Available") == "True" and sql("inventory", "select 1") == "1", st
+    apply(*SECRETS()); wait("inventory", lambda: ready("neondatabase", "inventory")); wait("users", lambda: users_ready("inventory")); as_user("inventory", "reader", "select 1"); log("  ok, the owner has a new password and kept its name")
+
     log("Delete and adopt a database")
     k("delete", "neondatabase", "orders", "--timeout=120s"); apply(database("orders")); reason("neondatabase", "orders", "AdoptionRequired"); assert status("neondatabase", "orders")["phase"] == "Blocked"
     broken = location("backups/") | {"bucket": "missing"}; apply(database("orders", adoptExisting=True, backup={"schedule": "* * * * *", "storage": broken}))
@@ -190,12 +243,14 @@ try:
     log("Branch and point in time")
     sql("inventory", "insert into marker values('kept')"); time.sleep(2); then = sql("inventory", "select to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"); time.sleep(2)
     sql("inventory", "delete from marker where v = 'kept'; insert into marker values('mistake')"); s = time.time()
-    past, copy = database("past", source={"databaseID": "inventory", "time": then}), database("copy", source={"databaseID": "inventory"}, deletionPolicy="Delete")
+    past, copy = database("past", source={"databaseID": "inventory", "time": then}, users=[READER | {"passwordSecretRef": "writer"}]), database("copy", source={"databaseID": "inventory"}, deletionPolicy="Delete")
     apply(past, copy, database("future", authSecretRef="past-auth", source={"databaseID": "inventory", "time": "2099-01-01T00:00:00Z"}))
     for d in ("past", "copy"): wait(d, lambda: ready("neondatabase", d))
     log(f"  both ready after {time.time() - s:.0f}s"); reason("neondatabase", "future", "TimeInFuture"); k("delete", "neondatabase", "future", "--timeout=60s")
     assert markers_of("past") == ["inventory-1", "kept"] and markers_of("copy") == ["inventory-1", "mistake"]
     assert k("get", "secret", "past-connection", "-o", "go-template={{.data.dbname | base64decode}}") == "inventory"
+    login("inventory", "reader", "reader-2"); login("past", "reader", "writer-1")
+    for d, u, pw in (("copy", "reader", "reader-2"), ("copy", "writer", "writer-1"), ("past", "reader", "reader-2"), ("past", "writer", "writer-1")): refused("authentication failed", login, d, u, pw)
     sql("copy", "insert into marker values('copy-1')"); sql("inventory", "delete from marker where v = 'mistake'"); sql("past", "create table own(i int); insert into own values(1)")
     apply(database("leaf", source={"databaseID": "copy"}, deletionPolicy="Delete")); wait("leaf", lambda: ready("neondatabase", "leaf"))
     assert (markers_of("inventory"), markers_of("copy"), markers_of("leaf")) == (["inventory-1"], ["copy-1", "inventory-1", "mistake"], ["copy-1", "inventory-1", "mistake"])
@@ -244,7 +299,7 @@ try:
     log("  ok, no commit lost, no recovery request, same timelines")
 
     sql("inventory", "create table ticks(id bigserial primary key)")
-    dbs, markers = [database("inventory"), database("orders", adoptExisting=True), past], ["orders-1", "orders-2"]
+    dbs, markers = [database("inventory", users=[READER, WRITER]), database("orders", adoptExisting=True), past], ["orders-1", "orders-2"]
     # The second round recovers a database that was itself recovered.
     for epoch, seconds in ((1, 150), (2, 75)):
         log(f"GATE 3, round {epoch}: abrupt total loss during writes")
@@ -269,6 +324,7 @@ try:
         assert markers_of("past") == ["inventory-1", "kept"] and sql("past", "select i from own") == "1"; log("  the branch kept its own history")
         apply(database("older", source={"databaseID": "inventory", "time": then}, deletionPolicy="Delete")); wait("older", lambda: ready("neondatabase", "older"))
         assert markers_of("older") == ["inventory-1", "kept"]; k("delete", "neondatabase", "older", "--timeout=120s"); log("  point in time reaches back across the recovery")
+        wait("users", lambda: users_ready("inventory")); as_user("inventory", "writer", "insert into app.later(v) values('again')"); refused("permission denied", as_user, "inventory", "reader", "delete from app.later"); log("  users still work")
         assert before <= have, "rows from before this round are missing"
         assert not [i for i, l, _ in lost if l <= claimed], "a commit inside the claimed boundary is missing"
         assert not [i for i, _, t in lost if t <= promised], "a commit before recoverableTime is missing"
