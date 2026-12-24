@@ -20,7 +20,7 @@ jobs:
       contents: write
       packages: write
       id-token: write
-    uses: sphr2k/ci/.github/workflows/go.yml@0187283952e6576010af4ce0dd36ab67c3120070
+    uses: sphr2k/ci/.github/workflows/go.yml@aa3eb6c75ab09d254c6f8e1d761e0ea5fb4f61fb
     with:
       images: ./cmd/neonops
       approve-v1: ${{ inputs.approve_v1 == true }}
