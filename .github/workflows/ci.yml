@@ -15,50 +15,12 @@ concurrency:
   cancel-in-progress: false
 permissions: {}
 jobs:
-  plan:
+  go:
     permissions:
       contents: write
-    uses: sphr2k/ci/.github/workflows/release-plan.yml@5c8017cd8625fe8946116e09be5d4ce974181a01
+      packages: write
+      id-token: write
+    uses: sphr2k/ci/.github/workflows/go.yml@98e0589fe8630a891a8b15cff9030a8dddf1e85c
     with:
+      images: ./cmd/neonops
       approve-v1: ${{ inputs.approve_v1 == true }}
-      # A merge that changes one of these paths releases a version. A new ci pin alone does not.
-      shipped-paths: >-
-        [".", ":(exclude,glob)**/*_test.go", ":(exclude,glob)**/*.md", ":(exclude)docs", ":(exclude)hack",
-         ":(exclude).github", ":(exclude)mise.toml", ":(exclude)mise.lock",
-         ":(exclude).copier-answers.yml", ":(exclude).gitignore"]
-  build:
-    needs: plan
-    if: >-
-      !cancelled() && needs.plan.result == 'success' &&
-      (github.event_name == 'pull_request' || needs.plan.outputs.mode == 'build')
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-    uses: sphr2k/ci/.github/workflows/go-oci.yml@5c8017cd8625fe8946116e09be5d4ce974181a01
-    with:
-      target: ./cmd/neonops
-      coordinated-release: true
-      verify-in-finalizer: true
-      version: ${{ needs.plan.outputs.version }}
-  release:
-    needs: [plan, build]
-    if: >-
-      !cancelled() && needs.plan.result == 'success' &&
-      (needs.plan.outputs.mode == 'recover' ||
-       (needs.plan.outputs.mode == 'build' && needs.build.result == 'success'))
-    permissions:
-      contents: write
-      packages: write
-      id-token: write
-    uses: sphr2k/ci/.github/workflows/release-finalize.yml@5c8017cd8625fe8946116e09be5d4ce974181a01
-    with:
-      binary: neonops
-      artifacts: runtime
-      version: ${{ needs.plan.outputs.version }}
-      release-id: ${{ needs.plan.outputs.release-id }}
-      previous-version: ${{ needs.plan.outputs.previous-version }}
-      breaking: ${{ needs.plan.outputs.breaking }}
-      notes: ${{ needs.plan.outputs.notes }}
-      runtime-image: ${{ needs.build.outputs.candidate-image }}
-      runtime-digest: ${{ needs.build.outputs.candidate-digest }}
