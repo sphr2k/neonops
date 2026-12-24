@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -14,7 +15,32 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+
+	"github.com/sphr2k/neonops/internal/neterr"
 )
+
+// UnavailableError means that object storage, or the endpoint for its credentials, could not be used.
+type UnavailableError struct {
+	Name string
+	Err  error
+}
+
+// Error stays the same while the outage lasts.
+func (e *UnavailableError) Error() string {
+	var answer interface{ HTTPStatusCode() int }
+	if !errors.As(e.Err, &answer) || answer.HTTPStatusCode() == 0 {
+		return e.Name + ": " + neterr.Cause(e.Err)
+	}
+	text := fmt.Sprintf("%s: HTTP %d", e.Name, answer.HTTPStatusCode())
+	var api smithy.APIError
+	if errors.As(e.Err, &api) && api.ErrorCode() != "" {
+		text += " " + api.ErrorCode()
+	}
+	return text
+}
+
+func (e *UnavailableError) Unwrap() error { return e.Err }
 
 type S3Config struct {
 	Endpoint, Region, Bucket, Prefix string
@@ -33,10 +59,17 @@ func StaticCredentials(accessKeyID, secretAccessKey string) aws.CredentialsProvi
 
 // EndpointCredentials loads credentials from an AWS container credentials endpoint and renews them before they expire.
 func EndpointCredentials(url string, token func() (string, error)) aws.CredentialsProvider {
-	return aws.NewCredentialsCache(endpointcreds.New(url, func(o *endpointcreds.Options) {
+	cache := aws.NewCredentialsCache(endpointcreds.New(url, func(o *endpointcreds.Options) {
 		o.HTTPClient = awshttp.NewBuildableClient().WithTimeout(30 * time.Second)
 		o.AuthorizationTokenProvider = endpointcreds.TokenProviderFunc(token)
 	}), func(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = 5 * time.Minute })
+	return aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
+		c, err := cache.Retrieve(ctx)
+		if err != nil {
+			err = &UnavailableError{"credentials endpoint " + url, err}
+		}
+		return c, err
+	})
 }
 
 func NewS3(cfg S3Config) *S3Objects {
@@ -57,6 +90,13 @@ func status(err error) int {
 	return 0
 }
 
+func (o *S3Objects) unavailable(err error) error {
+	if credentials := (*UnavailableError)(nil); err == nil || errors.As(err, &credentials) {
+		return err
+	}
+	return &UnavailableError{fmt.Sprintf("bucket %q at %s", o.cfg.Bucket, o.cfg.Endpoint), err}
+}
+
 func (o *S3Objects) Get(ctx context.Context, key string) ([]byte, string, error) {
 	out, err := o.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: &o.cfg.Bucket, Key: aws.String(o.cfg.Prefix + key)})
 	if err != nil {
@@ -64,11 +104,11 @@ func (o *S3Objects) Get(ctx context.Context, key string) ([]byte, string, error)
 		if status(err) == http.StatusNotFound && !strings.Contains(err.Error(), "NoSuchBucket") {
 			return nil, "", ErrNotFound
 		}
-		return nil, "", err
+		return nil, "", o.unavailable(err)
 	}
 	defer func() { _ = out.Body.Close() }()
 	body, err := io.ReadAll(out.Body)
-	return body, aws.ToString(out.ETag), err
+	return body, aws.ToString(out.ETag), o.unavailable(err)
 }
 
 func (o *S3Objects) Put(ctx context.Context, key string, body []byte, ifMatch string) error {
@@ -82,7 +122,7 @@ func (o *S3Objects) Put(ctx context.Context, key string, body []byte, ifMatch st
 	if s := status(err); s == http.StatusPreconditionFailed || s == http.StatusConflict {
 		return ErrConflict
 	}
-	return err
+	return o.unavailable(err)
 }
 
 func (o *S3Objects) List(ctx context.Context, prefix string, max int32) ([]string, error) {
@@ -94,7 +134,7 @@ func (o *S3Objects) List(ctx context.Context, prefix string, max int32) ([]strin
 	for p := s3.NewListObjectsV2Paginator(o.Client, in); p.HasMorePages(); {
 		page, err := p.NextPage(ctx)
 		if err != nil {
-			return nil, err
+			return nil, o.unavailable(err)
 		}
 		for _, obj := range page.Contents {
 			keys = append(keys, strings.TrimPrefix(aws.ToString(obj.Key), o.cfg.Prefix))

@@ -27,7 +27,7 @@ func newDatabase(db *api.NeonDatabase, st *registry.State, tenantID, timelineID 
 	case !ok:
 		return e, waiting("SourceMissing", "source %q does not exist in this cluster", s.DatabaseID)
 	case src.State == registry.Deleting:
-		return e, blocked("SourceDeleting", "source %q is being deleted", s.DatabaseID)
+		return e, blocked("SourceDeleting", "source %q is being deleted, choose another one", s.DatabaseID)
 	case src.State != registry.Created || src.Importing:
 		return e, waiting("SourceNotReady", "source %q is still being created", s.DatabaseID)
 	case src.PostgresVersion != db.Spec.PostgresVersion:
@@ -47,9 +47,9 @@ func newDatabase(db *api.NeonDatabase, st *registry.State, tenantID, timelineID 
 func createTimeline(ctx context.Context, id string, s *storage, ownerID string, e registry.Database) error {
 	if e.Source == nil {
 		if err := s.ps.CreateTimeline(ctx, e.TenantID, e.TimelineID, e.PostgresVersion); err != nil {
-			return waiting("CreatingTimeline", "%v", err)
+			return progressing("CreatingTimeline", "%v", err)
 		}
-		return waiting("CreatingTimeline", "timeline %s was created", e.TimelineID)
+		return progressing("CreatingTimeline", "timeline %s was created", e.TimelineID)
 	}
 	if e.Source.TimelineID == "" {
 		from, err := branchPoint(ctx, s, e.Source)
@@ -86,15 +86,15 @@ func createTimeline(ctx context.Context, id string, s *storage, ownerID string, 
 	}
 	parent, err := s.ps.Timeline(ctx, e.TenantID, e.Source.TimelineID)
 	if err != nil {
-		return waiting("Branching", "timeline %s of the source: %v", e.Source.TimelineID, err)
+		return progressing("Branching", "timeline %s of the source: %v", e.Source.TimelineID, err)
 	}
 	if parent.LastRecordLSN < at {
-		return waiting("Branching", "the pageserver is at %s and still has to reach %s", parent.LastRecordLSN, at)
+		return progressing("Branching", "the pageserver still has to reach %s", at)
 	}
 	if err := s.ps.Branch(ctx, e.TenantID, e.TimelineID, e.Source.TimelineID, &at); err != nil {
-		return waiting("Branching", "%v", err)
+		return progressing("Branching", "%v", err)
 	}
-	return waiting("Branching", "timeline %s starts from %s at %s", e.TimelineID, e.Source.TimelineID, at)
+	return progressing("Branching", "timeline %s starts from %s at %s", e.TimelineID, e.Source.TimelineID, at)
 }
 
 // branchPoint turns the requested source into an exact position.
@@ -111,7 +111,7 @@ func branchPoint(ctx context.Context, s *storage, source *registry.Source) (*neo
 	switch {
 	case errors.Is(err, neon.ErrNotFound): // Nothing was written since the last recovery.
 	case err != nil:
-		return nil, waiting("SafekeeperUnavailable", "%v", err)
+		return nil, progressing("SafekeeperUnavailable", "%v", err)
 	case src.Name == "":
 		end = wal.CommitLSN
 	default:
@@ -119,7 +119,7 @@ func branchPoint(ctx context.Context, s *storage, source *registry.Source) (*neo
 	}
 	tl, err := s.ps.Timeline(ctx, src.TenantID, src.TimelineID)
 	if err != nil {
-		return nil, waiting("PageserverUnavailable", "timeline %s of the source: %v", src.TimelineID, err)
+		return nil, progressing("PageserverUnavailable", "timeline %s of the source: %v", src.TimelineID, err)
 	}
 	if source.Time == "" {
 		return &neon.Point{Timeline: src.TimelineID, LSN: max(end, tl.LastRecordLSN)}, nil
@@ -130,17 +130,17 @@ func branchPoint(ctx context.Context, s *storage, source *registry.Source) (*neo
 		return nil, blocked("InvalidTime", "%v", err)
 	}
 	if at.After(time.Now()) {
-		return nil, blocked("TimeInFuture", "%s is in the future", source.Time)
+		return nil, blocked("TimeInFuture", "%s is in the future, create the NeonDatabase again with an earlier time", source.Time)
 	}
 	p, err := s.ps.PointAt(ctx, src.TenantID, src.TimelineID, at)
 	if errors.Is(err, neon.ErrNoHistory) {
-		return nil, blocked("HistoryUnavailable", "database %q has no retained history at %s", source.DatabaseID, source.Time)
+		return nil, blocked("HistoryUnavailable", "database %q has no retained history at %s, create the NeonDatabase again with a later time", source.DatabaseID, source.Time)
 	}
 	if err != nil {
-		return nil, waiting("PageserverUnavailable", "%v", err)
+		return nil, progressing("PageserverUnavailable", "%v", err)
 	}
 	if p.Latest && tl.LastRecordLSN < end {
-		return nil, waiting("Branching", "the pageserver has not processed the latest commits of the source yet")
+		return nil, progressing("Branching", "the pageserver has not processed the latest commits of the source yet")
 	}
 	return p, nil
 }

@@ -8,6 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -117,6 +120,59 @@ func IsReady(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+const (
+	// An unschedulable Pod is normal while its volume is being bound.
+	schedulingGrace = 30 * time.Second
+	// Kubernetes waits up to five minutes between two runs of a crashing container.
+	crashWindow = 10 * time.Minute
+)
+
+// Problem returns what keeps a Pod from working and does not go away by waiting, or "".
+// The text stays the same across retries.
+func Problem(pod *corev1.Pod) string {
+	if pod == nil || pod.DeletionTimestamp != nil {
+		return ""
+	}
+	for _, c := range slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses) {
+		waiting := ""
+		if c.State.Waiting != nil {
+			waiting = c.State.Waiting.Reason
+		}
+		switch waiting {
+		case "ErrImagePull", "ImagePullBackOff": // They alternate.
+			return "ImagePullBackOff"
+		case "CreateContainerConfigError": // The message names the missing object.
+			return waiting + ": " + c.State.Waiting.Message
+		case "InvalidImageName", "CreateContainerError":
+			return waiting
+		}
+		last := c.State.Terminated
+		if last == nil {
+			last = c.LastTerminationState.Terminated
+		}
+		// Between two crashes the container runs for a moment.
+		looping := !c.Ready && c.RestartCount > 1 && last != nil && time.Since(last.FinishedAt.Time) < crashWindow
+		if waiting != "CrashLoopBackOff" && !looping {
+			continue
+		}
+		switch {
+		case last == nil:
+			return "CrashLoopBackOff"
+		case last.Reason == "OOMKilled":
+			return "CrashLoopBackOff (OOMKilled)"
+		default:
+			return fmt.Sprintf("CrashLoopBackOff (exit code %d)", last.ExitCode)
+		}
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && time.Since(c.LastTransitionTime.Time) > schedulingGrace {
+			message, _, _ := strings.Cut(c.Message, " preemption:")
+			return "cannot be scheduled: " + message
+		}
+	}
+	return ""
 }
 
 // Claim describes a retained volume. It has no owner reference on purpose.

@@ -5,6 +5,7 @@ point in time, dump, deletion, total loss.
 RustFS runs outside Kubernetes and is all that survives the loss. The pageserver
 volume is a 1 GiB filesystem, smaller than the database."""
 import json, os, subprocess, sys, tempfile, time
+from datetime import datetime
 
 NAME, S3, NET = "neonops-e2e", "neonops-e2e-s3", "kind"
 STORAGE, COMPUTE, OPERATOR = "neondatabase/neon:8464", "neondatabase/compute-node-v16:8464", os.environ.get("IMAGE", "ko.local/neonops:dev")
@@ -31,6 +32,10 @@ def ready(kind, name):
     o = get(kind, name)
     c = next((c for c in o.get("status", {}).get("conditions", []) if c["type"] == "Ready"), {})
     return c.get("status") == "True" and c.get("observedGeneration") == o["metadata"]["generation"], c.get("reason"), c.get("message")
+
+
+def status(kind, name): return get(kind, name)["status"]
+def condition(kind, name, want): return next((c["status"] for c in status(kind, name)["conditions"] if c["type"] == want), None)
 
 
 def wait(what, f, secs=300):
@@ -140,6 +145,9 @@ try:
     tenants = {d: get("neondatabase", d)["status"]["tenantID"] for d in ids}
     for d in ids: sql(d, f"create table marker(v text); insert into marker values('{d}-1')")
     apply(*SECRETS(), cluster(CREATE), database("inventory"), database("orders"))
+    assert status("neondatabase", "orders")["connection"] == {"host": "orders.apps.svc", "port": 5432, "database": "orders", "secretName": "orders-connection"}
+    wait("recoverableTime", lambda: ("recoverableTime" in status("neondatabase", "orders")["recovery"] and condition("neondatabase", "orders", "ContinuousArchiving") == "True", status("neondatabase", "orders")))
+    st = status("neoncluster", "home"); assert st["phase"] == "Ready" and [c["ready"] for c in st["components"]] == [True] * 3 and condition("neoncluster", "home", "ObjectStorageReachable") == "True", st
     log("  ok", ids)
 
     log("Access without a token")
@@ -167,10 +175,16 @@ try:
     assert ids == {d: get("neondatabase", d)["status"]["timelineID"] for d in ids} and get("neoncluster", "home")["status"]["epoch"] == 1
 
     log("Delete and adopt a database")
-    k("delete", "neondatabase", "orders", "--timeout=120s"); apply(database("orders")); reason("neondatabase", "orders", "AdoptionRequired")
+    k("delete", "neondatabase", "orders", "--timeout=120s"); apply(database("orders")); reason("neondatabase", "orders", "AdoptionRequired"); assert status("neondatabase", "orders")["phase"] == "Blocked"
+    broken = location("backups/") | {"bucket": "missing"}; apply(database("orders", adoptExisting=True, backup={"schedule": "* * * * *", "storage": broken}))
+    wait("failed backup", lambda: (condition("neondatabase", "orders", "LastBackupSucceeded") == "False", status("neondatabase", "orders")), 300)
+    st = status("neondatabase", "orders"); log(" ", st["message"])
+    assert st["phase"] == "Degraded" and st["message"].startswith("backup: Job orders-backup-") and st["message"].endswith("failed in container upload") and ready("neondatabase", "orders")[0], st
+    assert "backup: Job" in k("get", "events", "--field-selector", "type=Warning,involvedObject.name=orders")
     apply(database("orders", adoptExisting=True, backup={"schedule": "* * * * *", "storage": location("backups/")}))
     wait("orders", lambda: ready("neondatabase", "orders")); assert sql("orders", "select v from marker") == "orders-1"
     wait("logical backup", lambda: "backups/orders/" in s3("http://127.0.0.1:19000/databases?list-type=2&prefix=backups%2F"), 240)
+    wait("backup status", lambda: (condition("neondatabase", "orders", "LastBackupSucceeded") == "True" and "lastSuccessTime" in status("neondatabase", "orders")["backup"], status("neondatabase", "orders")))
     apply(database("orders", adoptExisting=True)); log("  ok, and a scheduled dump was uploaded")
 
     log("Branch and point in time")
@@ -212,12 +226,12 @@ try:
     want = sql("inventory", check); log("  loaded", want)
     log("  cache:", sh("docker", "exec", f"{NAME}-control-plane", "df", "-h", "/mnt/cache").splitlines()[-1])
     sql("orders", "insert into marker values('orders-2')"); target = {d: lsn(sql(d, "select pg_current_wal_flush_lsn()")) for d in ids}; s = time.time()
-    wait("remote durability", lambda: all(lsn(get("neondatabase", d)["status"]["recoverableLSN"]) >= target[d] for d in ids), 600)
+    wait("remote durability", lambda: all(lsn(get("neondatabase", d)["status"]["recovery"]["recoverableLSN"]) >= target[d] for d in ids), 600)
     log(f"  recoverableLSN covers both databases after {time.time() - s:.0f}s")
 
     log("Lose only the pageserver volume")
     sql("inventory", "insert into marker values('only-in-wal')"); at = lsn(sql("inventory", "select pg_current_wal_flush_lsn()"))
-    durable = lsn(get("neondatabase", "inventory")["status"]["recoverableLSN"]); s = time.time()
+    durable = lsn(get("neondatabase", "inventory")["status"]["recovery"]["recoverableLSN"]); s = time.time()
     k("delete", "pvc", "home-pageserver-1", "--wait=false")
     wait("old volume released", lambda: sh("kubectl", "get", "pv", "small", "-o", "jsonpath={.status.phase}") == "Released")
     sh("docker", "exec", f"{NAME}-control-plane", "rm", "-rf", "/mnt/cache/data")
@@ -239,11 +253,11 @@ try:
         while time.time() - start < seconds:
             w.stdin.write("insert into ticks default values returning id;\nselect pg_current_wal_flush_lsn();\n"); w.stdin.flush()
             i = int(w.stdout.readline()); acked.append((i, lsn(w.stdout.readline().strip()), time.time())); time.sleep(0.05)
-        claimed = lsn(get("neondatabase", "inventory")["status"]["recoverableLSN"])
+        recovery = status("neondatabase", "inventory")["recovery"]; claimed, promised = lsn(recovery["recoverableLSN"]), datetime.fromisoformat(recovery["recoverableTime"]).timestamp()
         killed = time.time(); sh("docker", "kill", f"{NAME}-control-plane"); w.kill(); sh("kind", "delete", "cluster", "--name", NAME); log("  cluster destroyed")
 
         kubernetes()
-        apply(*SECRETS(), cluster(CREATE), *dbs); reason("neoncluster", "home", "ForeignOwner"); log("  unchanged manifests are refused")
+        apply(*SECRETS(), cluster(CREATE), *dbs); reason("neoncluster", "home", "ForeignOwner"); assert status("neoncluster", "home")["phase"] == "RecoveryRequired"; log("  unchanged manifests are refused")
         recover = cluster({"mode": "Recover", "requestID": f"rebuild-{epoch}", "expectedEpoch": epoch, "previousOwnerFenced": True}); s = time.time(); apply(recover)
         for d in (*ids, "past"): wait(d, lambda: ready("neondatabase", d), 300)
         log(f"  recovered in {time.time() - s:.0f}s")
@@ -257,6 +271,7 @@ try:
         assert markers_of("older") == ["inventory-1", "kept"]; k("delete", "neondatabase", "older", "--timeout=120s"); log("  point in time reaches back across the recovery")
         assert before <= have, "rows from before this round are missing"
         assert not [i for i, l, _ in lost if l <= claimed], "a commit inside the claimed boundary is missing"
+        assert not [i for i, _, t in lost if t <= promised], "a commit before recoverableTime is missing"
         log(f"  data intact; {len(lost)} of {len(acked)} acknowledged commits lost, the last {killed - min((t for *_, t in lost), default=killed):.0f}s")
         apply(recover); time.sleep(10); assert get("neoncluster", "home")["status"]["epoch"] == epoch + 1; log("  replayed request is a no-op")
         markers.append(f"orders-{epoch + 2}"); sql("orders", f"insert into marker values('{markers[-1]}')"); at = lsn(sql("orders", "select pg_current_wal_flush_lsn()"))
@@ -264,7 +279,7 @@ try:
             k("delete", "pod", p); time.sleep(3)
             for o in (("neoncluster", "home"), ("neondatabase", "inventory"), ("neondatabase", "orders")): wait(f"{o} after {p}", lambda: ready(*o))
         assert sql("inventory", check) == want and sql("orders", "select v from marker order by v").split() == markers; log("  ordinary restarts after recovery ok")
-        wait("remote durability", lambda: lsn(get("neondatabase", "orders")["status"]["recoverableLSN"]) >= at, 300)
+        wait("remote durability", lambda: lsn(get("neondatabase", "orders")["status"]["recovery"]["recoverableLSN"]) >= at, 300)
     log("PASSED")
 except BaseException as e:
     log("FAILED", type(e).__name__, e); diagnose()

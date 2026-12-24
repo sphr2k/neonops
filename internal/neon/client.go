@@ -71,7 +71,7 @@ type Timeline struct {
 	// State is a string or, for broken timelines, an object.
 	State json.RawMessage `json:"state"`
 	// The confirmed position. The plain remote_consistent_lsn is unconfirmed, and 0/0 after a restart until the next upload.
-	RemoteConsistentLSN string `json:"remote_consistent_lsn_visible"`
+	RemoteConsistentLSN LSN `json:"remote_consistent_lsn_visible"`
 	// LastRecordLSN is how far the pageserver has processed the WAL.
 	LastRecordLSN LSN `json:"last_record_lsn"`
 	// The branch point, unset for a root timeline.

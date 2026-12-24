@@ -22,7 +22,7 @@ const annotationTarget = "neonops.sphr2k.io/target"
 // import is one transaction, so an interrupted Job leaves nothing behind and can be repeated.
 func (r *DatabaseReconciler) ensureImport(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, host string) error {
 	if db.Spec.Source == nil || db.Spec.Source.Dumps == nil {
-		return blocked("ImportIncomplete", "the dump of databaseID %q was never imported completely", db.Spec.DatabaseID)
+		return blocked("ImportIncomplete", "the dump of databaseID %q was never imported completely, create the NeonDatabase again with source.dumps", db.Spec.DatabaseID)
 	}
 	name := db.Name + "-import"
 	job := &batchv1.Job{}
@@ -34,7 +34,7 @@ func (r *DatabaseReconciler) ensureImport(ctx context.Context, db *api.NeonDatab
 		if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
 			return err
 		}
-		return waiting("Importing", "Job %q was started", name)
+		return progressing("Importing", "Job %q was started", name)
 	}
 	if err != nil {
 		return err
@@ -42,10 +42,8 @@ func (r *DatabaseReconciler) ensureImport(ctx context.Context, db *api.NeonDatab
 	if !metav1.IsControlledBy(job, db) {
 		return &workload.ConflictError{Kind: "Job", Name: name}
 	}
-	for _, c := range job.Status.Conditions {
-		if c.Type == batchv1.JobComplete && c.Status == corev1.ConditionTrue {
-			return nil
-		}
+	if jobIs(job, batchv1.JobComplete) {
+		return nil
 	}
 	if job.Annotations[annotationTarget] != host {
 		// The compute was replaced and took the unfinished transaction with it.
@@ -54,14 +52,21 @@ func (r *DatabaseReconciler) ensureImport(ctx context.Context, db *api.NeonDatab
 				return err
 			}
 		}
-		return waiting("Importing", "the compute was replaced, the import starts again")
+		return progressing("Importing", "the compute was replaced, the import starts again")
 	}
-	for _, c := range job.Status.Conditions {
-		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
-			return blocked("ImportFailed", "see the logs of Job %q, delete it to try again", name)
+	if jobIs(job, batchv1.JobFailed) {
+		return blocked("ImportFailed", "see the logs of Job %q, delete it to try again", name)
+	}
+	pods, err := r.jobPods(ctx, job)
+	if err != nil {
+		return err
+	}
+	if len(pods) > 0 {
+		if problem := workload.Problem(&pods[0]); problem != "" {
+			return failing("Importing", "Job %q: %s", name, problem)
 		}
 	}
-	return waiting("Importing", "Job %q is running", name)
+	return progressing("Importing", "Job %q is running", name)
 }
 
 func (r *DatabaseReconciler) importJob(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, name, host string) (*batchv1.Job, error) {

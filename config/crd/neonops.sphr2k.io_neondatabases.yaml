@@ -18,15 +18,21 @@ spec:
     - jsonPath: .spec.clusterRef
       name: Cluster
       type: string
-    - jsonPath: .status.conditions[?(@.type=="Ready")].status
-      name: Ready
+    - jsonPath: .status.conditions[?(@.type=="Available")].status
+      name: Available
       type: string
-    - jsonPath: .status.conditions[?(@.type=="Ready")].reason
-      name: Reason
+    - jsonPath: .status.phase
+      name: Status
       type: string
+    - jsonPath: .status.backup.lastSuccessTime
+      name: Last Backup
+      type: date
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
+    - jsonPath: .status.message
+      name: Message
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -230,6 +236,18 @@ spec:
                 && self.postgresVersion == oldSelf.postgresVersion
           status:
             properties:
+              backup:
+                properties:
+                  lastAttemptTime:
+                    description: LastAttemptTime is when the newest dump was scheduled.
+                    format: date-time
+                    type: string
+                  lastSuccessTime:
+                    description: LastSuccessTime is when the newest successful dump
+                      finished.
+                    format: date-time
+                    type: string
+                type: object
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -289,17 +307,58 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              connection:
+                description: Connection is where applications connect. The credentials
+                  are in the Secret.
+                properties:
+                  database:
+                    type: string
+                  host:
+                    type: string
+                  port:
+                    format: int32
+                    type: integer
+                  secretName:
+                    type: string
+                required:
+                - database
+                - host
+                - port
+                - secretName
+                type: object
+              message:
+                description: Message explains the phase. It is empty while everything
+                  is in order.
+                type: string
               observedGeneration:
                 format: int64
                 type: integer
-              recoverableLSN:
-                description: RecoverableLSN is the last position known to be in object
-                  storage. Later commits are lost with the local volumes.
+              phase:
+                description: Phase sums up the status for people. Everything else
+                  reads conditions.
+                enum:
+                - Deleting
+                - RecoveryRequired
+                - Blocked
+                - Failing
+                - Waiting
+                - Progressing
+                - Degraded
+                - Ready
                 type: string
-              recoverableLSNTime:
-                description: RecoverableLSNTime is when RecoverableLSN was measured.
-                format: date-time
-                type: string
+              recovery:
+                description: Recovery is what survives the loss of all local volumes.
+                properties:
+                  recoverableLSN:
+                    description: RecoverableLSN is the last position known to be in
+                      object storage. Later commits are lost with the local volumes.
+                    type: string
+                  recoverableTime:
+                    description: RecoverableTime covers every commit acknowledged
+                      up to then.
+                    format: date-time
+                    type: string
+                type: object
               tenantID:
                 type: string
               timelineID:

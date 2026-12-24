@@ -73,6 +73,13 @@ rules:
   - update
   - watch
 - apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - neonops.sphr2k.io
   resources:
   - neonclusters
