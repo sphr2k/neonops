@@ -60,7 +60,7 @@ Sizes illustrate the interface. The pageserver size sets the cache, not the data
 
 ## API contract
 
-All references are namespaced. Resolve each Secret by name in the same namespace. The storage Secret supplies `accessKeyID` and `secretAccessKey`. The user-managed auth Secret supplies `username` and `password` and must be recoverable independently of Kubernetes. Never store their values in Git, status, events or the operator registry.
+All references are namespaced. Resolve each Secret by name in the same namespace. The storage Secret supplies `accessKeyID` and `secretAccessKey`. The user-managed auth Secret supplies `username` and `password` and must be recoverable independently of Kubernetes. Never store their values in Git, status, events or the operator registry. The registry records only the username of the owner.
 
 ### Short-lived storage credentials
 
@@ -85,7 +85,7 @@ Both fields can be exchanged on a running cluster. That restarts the storage Pod
 | Resource | Contract |
 | --- | --- |
 | NeonCluster | One storage pair shared by its databases. Immutable clusterID, endpoint, bucket, region and normalized prefix. Each volume supports an optional storageClassName. Retain PVCs by default. A lost pageserver volume is replaced automatically. |
-| NeonDatabase | One unsharded tenant, one current timeline, one writable compute and one application database named after databaseID. Immutable clusterRef, databaseID and major version. Reusing the data of a deleted resource requires `adoptExisting: true`. An optional `backup` block schedules logical dumps. An optional `source` starts it as a [branch, a past state or a restored dump](#branches-point-in-time-recovery-and-dumps). |
+| NeonDatabase | One unsharded tenant, one current timeline, one writable compute and one application database named after databaseID. Immutable clusterRef, databaseID and major version. Reusing the data of a deleted resource requires `adoptExisting: true`. An optional `backup` block schedules logical dumps. Optional `users` add [read-only and read-write logins](#users). An optional `source` starts it as a [branch, a past state or a restored dump](#branches-point-in-time-recovery-and-dumps). |
 
 ### Branches, point-in-time recovery and dumps
 
@@ -116,8 +116,40 @@ spec:
 
 - A source may be a database whose NeonDatabase was deleted, because its data is retained.
 - A branch keeps the PostgreSQL database name of its source. Applications read `dbname` from the connection Secret.
-- Use the username of the source for a branch. Its tables belong to that role. The password may differ.
+- A branch needs the owner username of its source, because the tables belong to that role. The password may differ.
 - A dump is imported in a single transaction, without owners and grants, as the application user. The Service stays closed until the import has succeeded. A failed import leaves an empty database and reports `ImportFailed`. Delete the Job `<name>-import` to try again.
+
+### Users
+
+The user in `authSecretRef` owns the database and runs the migrations. `users` adds logins that only work with data.
+
+```yaml
+spec:
+  authSecretRef: inventory-auth
+  users:
+    - name: grafana
+      access: ReadOnly
+      passwordSecretRef: inventory-grafana
+```
+
+| | Owner | ReadWrite | ReadOnly |
+| --- | --- | --- | --- |
+| Read | yes | yes | yes |
+| INSERT, UPDATE, DELETE, use sequences | yes | yes | no |
+| Create or change tables, TRUNCATE | yes | no | no |
+| Row-level security | bypassed | applies | applies |
+
+- `name` is the PostgreSQL role. The Secret supplies `password`. Each user gets a Secret `<database>-connection-<name>` with the same keys as the one of the owner.
+- Access covers every schema of the owner, including tables the owner creates later. It does not cover objects of other roles. Anything finer belongs in the migrations of the application.
+- Adding, changing and removing a user needs no restart. A new password applies within about a minute.
+- Removing a user closes its sessions and drops the role. Objects it owns pass to the owner. No data is deleted.
+- NeonOps manages the roles `neonops_readonly` and `neonops_readwrite` and their members, and no other role. Do not grant them to a role of a migration, it would be removed as an undeclared user. A user whose name belongs to another role reports `UserConflict`.
+- A branch inherits the logins of its source, with their passwords. Before the Service opens, NeonOps removes every managed user that the new database does not declare or whose Secret is missing. Roles from migrations stay as they are.
+- After the import of a dump the users are created again.
+
+The status lists every user, and the condition `UsersReady` says whether all of them can log in. It does not change `Ready`. If one fails, the phase is `Degraded`.
+
+The username of the owner cannot change, because the tables would stay with the old role and its login would keep working. It is recorded in the registry. Another username reports `OwnerMismatch`. A new password is applied by restarting the compute, which interrupts connections for some seconds.
 
 ### Deletion
 
@@ -125,7 +157,7 @@ spec:
 
 Require DNS label IDs and names. Validate derived resource names before mutation. Reject ambiguous prefix components, conflicting resource ownership and duplicate IDs. Bind stable logical names to the registry independently of Kubernetes UIDs. Never silently adopt a different database on rename.
 
-Publish a ClusterIP Service named `inventory` on port 5432 and a Secret named `inventory-connection` with host, port, dbname, username and password. Use the same naming rule for other databases. Publish ready endpoints only after verifying the expected tenant and timeline via compute configuration and checking application login, database identity and a SQL probe. Block on a conflicting Service or Secret. Credential rotation needs a separate protocol and is outside this version.
+Publish a ClusterIP Service named `inventory` on port 5432 and a Secret named `inventory-connection` with host, port, dbname, username and password. Use the same naming rule for other databases. Publish ready endpoints only after verifying the expected tenant and timeline via compute configuration and checking application login, database identity and a SQL probe. Block on a conflicting Service or Secret.
 
 ## Access to storage
 
@@ -189,6 +221,9 @@ status:
     port: 5432
     database: orders
     secretName: orders-connection
+  users:
+    - {name: grafana, ready: true, secretName: orders-connection-grafana}
+    - {name: worker, ready: false, message: 'waiting for Secret "orders-worker"'}
   recovery:
     recoverableTime: "2026-12-24T10:42:00Z"
     recoverableLSN: 0/14EE2C0
@@ -221,10 +256,11 @@ status:
 | --- | --- |
 | `Available` | Can the application connect now? Verified by a login through the Service, also while the operator is stuck elsewhere, for example because object storage is unreachable. |
 | `Ready` | Is it available and is the configuration of the database applied? |
+| `UsersReady` | Can every declared user log in with its access? |
 | `LastBackupSucceeded` | Did the newest finished dump succeed? `Unknown` before the first one. `False` also when a dump cannot start. |
 | `ContinuousArchiving` | Do commits reach object storage? `False` once a commit position has been waiting for 15 minutes. |
 
-Backups and archiving do not change `Ready`. They turn the phase to `Degraded`.
+Users, backups and archiving do not change `Ready`. They turn the phase to `Degraded`.
 
 `recoverableTime` is the promise behind archiving: every commit acknowledged up to then survives the loss of all local volumes. The operator notes the end of the WAL together with the time, and publishes that time once the pageserver confirms the position in object storage. It never derives it from the age of a file.
 

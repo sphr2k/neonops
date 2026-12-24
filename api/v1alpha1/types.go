@@ -8,8 +8,9 @@ import (
 // Condition types. True is always good.
 const (
 	Ready = "Ready"
-	// Available, LastBackupSucceeded and ContinuousArchiving belong to a NeonDatabase.
+	// Available, UsersReady, LastBackupSucceeded and ContinuousArchiving belong to a NeonDatabase.
 	Available           = "Available"
+	UsersReady          = "UsersReady"
 	LastBackupSucceeded = "LastBackupSucceeded"
 	ContinuousArchiving = "ContinuousArchiving"
 	// ObjectStorageReachable belongs to a NeonCluster.
@@ -169,6 +170,27 @@ type Source struct {
 	Dumps *S3Location `json:"dumps,omitempty"`
 }
 
+type Access string
+
+const (
+	AccessReadOnly  Access = "ReadOnly"
+	AccessReadWrite Access = "ReadWrite"
+)
+
+// User is an additional login that only works with data.
+type User struct {
+	// Name is the PostgreSQL role.
+	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]*[a-z0-9])?$`
+	// +kubebuilder:validation:MaxLength=40
+	// +kubebuilder:validation:XValidation:rule="!(self in ['postgres','public','none'])",message="reserved user name"
+	Name string `json:"name"`
+	// +kubebuilder:validation:Enum=ReadOnly;ReadWrite
+	Access Access `json:"access"`
+	// PasswordSecretRef names a Secret with password.
+	// +kubebuilder:validation:MinLength=1
+	PasswordSecretRef string `json:"passwordSecretRef"`
+}
+
 type DeletionPolicy string
 
 const (
@@ -188,9 +210,14 @@ type NeonDatabaseSpec struct {
 	DatabaseID string `json:"databaseID"`
 	// +kubebuilder:validation:Enum=16
 	PostgresVersion int `json:"postgresVersion"`
-	// AuthSecretRef names a Secret with username and password.
+	// AuthSecretRef names a Secret with username and password of the owner. The username cannot change.
 	// +kubebuilder:validation:MinLength=1
 	AuthSecretRef string `json:"authSecretRef"`
+	// Users can read, or read and write, but not change tables. Each one gets a Secret <name>-connection-<user>.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=100
+	Users []User `json:"users,omitempty"`
 	// AdoptExisting permits reusing the data of a deleted NeonDatabase with this databaseID.
 	AdoptExisting bool `json:"adoptExisting,omitempty"`
 	// Source starts a new databaseID as a branch, a past state or an imported dump of another one.
@@ -208,6 +235,14 @@ type Connection struct {
 	Port       int32  `json:"port"`
 	Database   string `json:"database"`
 	SecretName string `json:"secretName"`
+}
+
+type UserStatus struct {
+	Name  string `json:"name"`
+	Ready bool   `json:"ready"`
+	// SecretName is where applications read the connection of this user.
+	SecretName string `json:"secretName,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 // Recovery is what survives the loss of all local volumes.
@@ -228,13 +263,16 @@ type BackupStatus struct {
 type NeonDatabaseStatus struct {
 	Phase Phase `json:"phase,omitempty"`
 	// Message explains the phase. It is empty while everything is in order.
-	Message            string        `json:"message,omitempty"`
-	ObservedGeneration int64         `json:"observedGeneration,omitempty"`
-	TenantID           string        `json:"tenantID,omitempty"`
-	TimelineID         string        `json:"timelineID,omitempty"`
-	Connection         *Connection   `json:"connection,omitempty"`
-	Recovery           *Recovery     `json:"recovery,omitempty"`
-	Backup             *BackupStatus `json:"backup,omitempty"`
+	Message            string      `json:"message,omitempty"`
+	ObservedGeneration int64       `json:"observedGeneration,omitempty"`
+	TenantID           string      `json:"tenantID,omitempty"`
+	TimelineID         string      `json:"timelineID,omitempty"`
+	Connection         *Connection `json:"connection,omitempty"`
+	// +listType=map
+	// +listMapKey=name
+	Users    []UserStatus  `json:"users,omitempty"`
+	Recovery *Recovery     `json:"recovery,omitempty"`
+	Backup   *BackupStatus `json:"backup,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

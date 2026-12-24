@@ -85,8 +85,8 @@ func NewTenantConfig(cacheBytes int64) TenantConfig {
 		CompactionThreshold: 4, CompactionUpperLimit: 4, L0FlushDelayThreshold: 6, L0FlushStallThreshold: 8}
 }
 
-// scram returns a deterministic verifier so that unchanged credentials do not look like drift.
-func scram(username, password, saltSeed string) (string, error) {
+// Scram returns a deterministic verifier so that unchanged credentials do not look like drift.
+func Scram(username, password, saltSeed string) (string, error) {
 	const iterations = 4096
 	seed := sha256.Sum256([]byte(saltSeed + "/" + username))
 	salt := seed[:16]
@@ -112,7 +112,7 @@ type Compute struct {
 }
 
 func (c Compute) Config() ([]byte, error) {
-	verifier, err := scram(c.Username, c.Password, c.TimelineID)
+	verifier, err := Scram(c.Username, c.Password, c.TimelineID)
 	if err != nil {
 		return nil, err
 	}

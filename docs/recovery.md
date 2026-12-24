@@ -17,6 +17,7 @@ Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/
 | databases | Stable name and ID map to tenant, timeline, major version and lifecycle state |
 | ancestors | Per database, the timelines earlier recoveries branched from |
 | source | Per branched database, the exact timeline and LSN it starts from, recorded before creation. Blocks deletion of that timeline. |
+| owner | Per database, the username all tables belong to. Another one is refused. |
 | claims | PVC UID per storage component in the current epoch |
 | tenantGenerations | Last reserved generation per tenant, including pending attachments |
 | activeOperation | Request ID, input digest, owner, phase, exact target identities and step receipts |

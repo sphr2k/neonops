@@ -63,6 +63,8 @@ type Database struct {
 	Source *Source `json:"source,omitempty"`
 	// PostgresName is the name inside PostgreSQL if it is not the databaseID. Branches keep the name of their source.
 	PostgresName string `json:"postgresName,omitempty"`
+	// Owner is the PostgreSQL role that all tables belong to.
+	Owner string `json:"owner,omitempty"`
 	// Importing means that a dump still has to be imported.
 	Importing bool `json:"importing,omitempty"`
 }

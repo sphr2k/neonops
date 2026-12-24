@@ -44,6 +44,9 @@ The implementation must behave this way because each case can destroy data. Thes
 | Storage access | Without a token the management APIs and the data ports refuse, `/metrics` answers. A Pod outside the cluster's components cannot reach the broker or the internal compute port. |
 | Branch | Contains every acknowledged commit. Parent and child diverge without affecting each other. |
 | Point in time | Contains the last commit before the requested time and none after it, also for a time before a branch or recovery. |
+| Users | ReadOnly and ReadWrite can do what the [specification](spec.md#users) says, also on later tables. Changes need no restart. A broken user leaves the database `Ready`. |
+| Users of a branch | The logins of the source are refused unless the branch declares them. |
+| Owner | A new password works after a restart. Another username is blocked. |
 | Failed dump | `LastBackupSucceeded` is False and the phase `Degraded`. The database stays `Ready`. |
 | Dump | Contents equal the source at the time of the dump. The Service opens only after the import. |
 | Deletion | `Delete` waits for dependent branches, then removes the remote objects of that database only. |

@@ -33,7 +33,7 @@ func newDatabase(db *api.NeonDatabase, st *registry.State, tenantID, timelineID 
 	case src.PostgresVersion != db.Spec.PostgresVersion:
 		return e, blocked("VersionMismatch", "source %q holds PostgreSQL %d data", s.DatabaseID, src.PostgresVersion)
 	}
-	e.TenantID, e.Source = src.TenantID, &registry.Source{DatabaseID: s.DatabaseID}
+	e.TenantID, e.Owner, e.Source = src.TenantID, src.Owner, &registry.Source{DatabaseID: s.DatabaseID}
 	if s.Time != nil {
 		e.Source.Time = s.Time.UTC().Format(time.RFC3339)
 	}
