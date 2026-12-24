@@ -166,12 +166,91 @@ bootstrap:
 
 The flag records an administrator's assertion. It cannot stop an old process. Restrict changes to trusted infrastructure administrators. See the [recovery protocol](recovery.md).
 
-## Lifecycle and status
+## Lifecycle
 
 - A missing cluster, Secret or pending claim yields a specific waiting condition and requeue. A fresh database on an existing cluster may proceed only after cluster ownership is established.
-- Report observedGeneration, Ready, Progressing, RecoveryRequired and Degraded conditions with reason, transition time and actionable messages. Expose active request ID, epoch, logical mappings and last verified remote LSN per timeline when known. Distinguish stale evidence from a current measurement.
+- Report progress and problems as described in [Status](#status).
 - Deletion withdraws endpoints and stops owned compute before cleanup. Block cluster deletion while dependent databases are active. Retain remote data, registry entries and claims unless `deletionPolicy: Delete` was set. Reuse requires explicit recovery or adoption. No implicit purge, including on GitOps prune. Namespace deletion can still destroy PVCs.
 - On compatible image updates pin a tested component set, serialize changes and check readiness before routing traffic. Block unknown on-disk compatibility and major upgrades. No automatic downgrade.
+
+## Status
+
+The status answers three questions: can the application connect, is something wrong, and who has to act. [ADR 0004](adr/0004-status.md) explains the shape.
+
+```yaml
+status:
+  phase: Degraded
+  message: 'backup: Job orders-backup-2944 failed in container upload'
+  observedGeneration: 4
+  tenantID: 1f0c…
+  timelineID: 8ab2…
+  connection:
+    host: orders.apps.svc
+    port: 5432
+    database: orders
+    secretName: orders-connection
+  recovery:
+    recoverableTime: "2026-12-24T10:42:00Z"
+    recoverableLSN: 0/14EE2C0
+  backup:
+    lastSuccessTime: "2026-12-21T03:00:41Z"
+    lastAttemptTime: "2026-12-24T03:00:00Z"
+  conditions: []
+```
+
+### Phase
+
+`phase` and `message` are for people. Everything else reads conditions. If several phases apply, the first one in this table wins.
+
+| Phase | Meaning | Who acts |
+| --- | --- | --- |
+| `Deleting` | Being deleted. The message names what it waits for. | Depends on the message |
+| `RecoveryRequired` | Ownership or data is unclear | Administrator, see [recovery](recovery.md) |
+| `Blocked` | The configuration cannot be applied as it is | Administrator, the message says how |
+| `Failing` | Infrastructure is broken: object storage, image, crash, no room for a Pod | Whoever fixes the cause. The operator keeps trying. |
+| `Waiting` | A Secret, the cluster or a source does not exist yet | Nobody else once it is there |
+| `Progressing` | The operator is working | Nobody |
+| `Degraded` | The database works, something next to it does not | Administrator, without an outage |
+| `Ready` | Everything is in order | Nobody |
+
+### Conditions of a NeonDatabase
+
+`True` is always good. Every condition has its own reason and message. A condition for something that is not configured is absent.
+
+| Condition | Question |
+| --- | --- |
+| `Available` | Can the application connect now? Verified by a login through the Service, also while the operator is stuck elsewhere, for example because object storage is unreachable. |
+| `Ready` | Is it available and is the configuration of the database applied? |
+| `LastBackupSucceeded` | Did the newest finished dump succeed? `Unknown` before the first one. `False` also when a dump cannot start. |
+| `ContinuousArchiving` | Do commits reach object storage? `False` once a commit position has been waiting for 15 minutes. |
+
+Backups and archiving do not change `Ready`. They turn the phase to `Degraded`.
+
+`recoverableTime` is the promise behind archiving: every commit acknowledged up to then survives the loss of all local volumes. The operator notes the end of the WAL together with the time, and publishes that time once the pageserver confirms the position in object storage. It never derives it from the age of a file.
+
+### Status of a NeonCluster
+
+```yaml
+status:
+  phase: Failing
+  message: 'pageserver: ImagePullBackOff'
+  observedGeneration: 2
+  epoch: 1
+  components:
+    - {name: safekeeper, ready: true}
+    - {name: pageserver, ready: false, message: ImagePullBackOff}
+    - {name: broker, ready: true}
+  conditions: []
+```
+
+`components` always lists all three, also while the operator is stuck before reaching them. The conditions are `Ready` and `ObjectStorageReachable`.
+
+### Rules
+
+- A message names the object and, if a person has to act, the next step. It contains no credentials and no numbers that change all the time.
+- What Kubernetes reports about a Pod, such as `ImagePullBackOff`, `CrashLoopBackOff`, `OOMKilled` or that it cannot be scheduled, appears in the message and makes the phase `Failing`.
+- Events are written only when the phase or a condition changes.
+- `tenantID`, `timelineID` and `epoch` guard against lost registrations. They keep their place in the status across operator versions.
 
 ## Workload lifecycle
 
