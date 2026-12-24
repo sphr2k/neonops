@@ -18,8 +18,8 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
-    - jsonPath: .status.conditions[?(@.type=="Ready")].reason
-      name: Reason
+    - jsonPath: .status.phase
+      name: Status
       type: string
     - jsonPath: .status.epoch
       name: Epoch
@@ -27,6 +27,9 @@ spec:
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
+    - jsonPath: .status.message
+      name: Message
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -186,6 +189,24 @@ spec:
             properties:
               activeRequestID:
                 type: string
+              components:
+                items:
+                  description: Component is one storage process.
+                  properties:
+                    message:
+                      type: string
+                    name:
+                      type: string
+                    ready:
+                      type: boolean
+                  required:
+                  - name
+                  - ready
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -249,9 +270,26 @@ spec:
                 description: Epoch is the ownership epoch recorded in the remote registry.
                 format: int64
                 type: integer
+              message:
+                description: Message explains the phase. It is empty while everything
+                  is in order.
+                type: string
               observedGeneration:
                 format: int64
                 type: integer
+              phase:
+                description: Phase sums up the status for people. Everything else
+                  reads conditions.
+                enum:
+                - Deleting
+                - RecoveryRequired
+                - Blocked
+                - Failing
+                - Waiting
+                - Progressing
+                - Degraded
+                - Ready
+                type: string
             type: object
         required:
         - spec

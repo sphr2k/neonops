@@ -79,10 +79,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := (&controller.ClusterReconciler{Client: mgr.GetClient(), Config: cfg}).SetupWithManager(mgr); err != nil {
+	if err := (&controller.ClusterReconciler{Client: mgr.GetClient(), Config: cfg, Recorder: mgr.GetEventRecorder("neonops")}).SetupWithManager(mgr); err != nil {
 		return err
 	}
-	if err := (&controller.DatabaseReconciler{Client: mgr.GetClient(), Config: cfg}).SetupWithManager(mgr); err != nil {
+	if err := (&controller.DatabaseReconciler{Client: mgr.GetClient(), Config: cfg, Recorder: mgr.GetEventRecorder("neonops")}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err := mgr.Add(&upcall.Server{Addr: ":8082", Lookup: func(ctx context.Context, key types.NamespacedName) (*upcall.Cluster, error) {

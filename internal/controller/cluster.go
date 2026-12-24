@@ -11,12 +11,16 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	api "github.com/sphr2k/neonops/api/v1alpha1"
 	"github.com/sphr2k/neonops/internal/neon"
@@ -33,15 +37,17 @@ import (
 // +kubebuilder:rbac:groups="",resources=serviceaccounts/token,verbs=create
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups=batch,resources=cronjobs;jobs,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update
 
 type ClusterReconciler struct {
 	client.Client
-	Config Config
+	Config   Config
+	Recorder events.EventRecorder
 }
 
 func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).For(&api.NeonCluster{}).
+	return ctrl.NewControllerManagedBy(mgr).For(&api.NeonCluster{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&corev1.Pod{}).Owns(&corev1.Service{}).Owns(&appsv1.Deployment{}).Owns(&networkingv1.NetworkPolicy{}).Complete(r)
 }
 
@@ -63,15 +69,78 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		err = r.reconcile(ctx, cl)
 	}
-	next := classify(err, cl.Generation, &cl.Status.Conditions)
-	cl.Status.ObservedGeneration = cl.Generation
+	cl.Status.Components = nil
+	for _, name := range []string{"safekeeper", "pageserver", "broker"} {
+		c, err := r.component(ctx, cl, name)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		cl.Status.Components = append(cl.Status.Components, c)
+	}
+	if meta.FindStatusCondition(cl.Status.Conditions, api.ObjectStorageReachable) == nil {
+		setCondition(&cl.Status.Conditions, cl.Generation, api.ObjectStorageReachable, metav1.ConditionUnknown, "NotChecked", "object storage was not needed yet")
+	}
+	state, next := summarize(err, cl.DeletionTimestamp != nil, cl.Generation, &cl.Status.Conditions)
+	cl.Status.Phase, cl.Status.Message, cl.Status.ObservedGeneration = state.phase, state.message, cl.Generation
 	if !equality.Semantic.DeepEqual(before, &cl.Status) {
-		ctrl.LoggerFrom(ctx).Info("state", "result", fmt.Sprint(err))
+		ctrl.LoggerFrom(ctx).Info("state", "phase", state.phase, "result", fmt.Sprint(err))
 		if err := r.Status().Update(ctx, cl); err != nil {
 			return ctrl.Result{}, err
 		}
+		announce(r.Recorder, cl, before.Phase, state, before.Conditions, cl.Status.Conditions)
 	}
 	return ctrl.Result{RequeueAfter: next}, nil
+}
+
+// component reads one storage process. The message is empty unless something is broken.
+func (r *ClusterReconciler) component(ctx context.Context, cl *api.NeonCluster, name string) (api.Component, error) {
+	c, pods := api.Component{Name: name}, &corev1.PodList{}
+	err := r.List(ctx, pods, client.InNamespace(cl.Namespace), client.MatchingLabels(componentLabels(cl, name)))
+	for _, p := range pods.Items {
+		c.Ready = c.Ready || p.DeletionTimestamp == nil && workload.IsReady(&p)
+		if problem := workload.Problem(&p); problem != "" {
+			c.Message = problem
+		}
+	}
+	return c, err
+}
+
+// notReady reports a Pod that the reconcile has to wait for.
+func notReady(reason, component string, state workload.State, pod *corev1.Pod) error {
+	if problem := workload.Problem(pod); problem != "" {
+		return failing(reason, "%s: %s", component, problem)
+	}
+	return progressing(reason, "%s is %s", component, state)
+}
+
+// witness remembers whether object storage could be used.
+type witness struct {
+	registry.Objects
+	used   bool
+	outage *registry.UnavailableError
+}
+
+func (w *witness) note(err error) {
+	w.used = true
+	errors.As(err, &w.outage)
+}
+
+func (w *witness) Get(ctx context.Context, key string) ([]byte, string, error) {
+	body, etag, err := w.Objects.Get(ctx, key)
+	w.note(err)
+	return body, etag, err
+}
+
+func (w *witness) Put(ctx context.Context, key string, body []byte, ifMatch string) error {
+	err := w.Objects.Put(ctx, key, body, ifMatch)
+	w.note(err)
+	return err
+}
+
+func (w *witness) List(ctx context.Context, prefix string, max int32) ([]string, error) {
+	keys, err := w.Objects.List(ctx, prefix, max)
+	w.note(err)
+	return keys, err
 }
 
 func pageserverName(cluster string) string { return cluster + "-pageserver" }
@@ -93,6 +162,15 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cl *api.NeonCluster) 
 		return err
 	}
 	store := r.Config.store(cfg, cl.Spec.ClusterID)
+	seen := &witness{Objects: store.Objects}
+	store.Objects = seen
+	defer func() {
+		if seen.outage != nil {
+			setCondition(&cl.Status.Conditions, cl.Generation, api.ObjectStorageReachable, metav1.ConditionFalse, "ObjectStorageUnavailable", seen.outage.Error())
+		} else if seen.used {
+			setCondition(&cl.Status.Conditions, cl.Generation, api.ObjectStorageReachable, metav1.ConditionTrue, "Reachable", "the registry can be used")
+		}
+	}()
 	st, inst, err := claimOwnership(ctx, r.Client, cl, store)
 	if err != nil {
 		return err
@@ -160,15 +238,15 @@ func (r *ClusterReconciler) recoverDatabases(ctx context.Context, cl *api.NeonCl
 		if old, err := ps.Timeline(ctx, db.TenantID, db.TimelineID); errors.Is(err, neon.ErrNotFound) {
 			return needsRecovery("TimelineMissing", "database %q: timeline %s was not recovered", id, db.TimelineID)
 		} else if err != nil || !old.Active() {
-			return waiting("Attaching", "timeline of database %q is not active yet", id)
+			return progressing("Attaching", "timeline of database %q is not active yet", id)
 		}
 		if tl, err := ps.Timeline(ctx, db.TenantID, branch); errors.Is(err, neon.ErrNotFound) {
 			if err := ps.Branch(ctx, db.TenantID, branch, db.TimelineID, nil); err != nil {
-				return waiting("Branching", "database %q: %v", id, err)
+				return progressing("Branching", "database %q: %v", id, err)
 			}
-			return waiting("Branching", "database %q continues on timeline %s", id, branch)
+			return progressing("Branching", "database %q continues on timeline %s", id, branch)
 		} else if err != nil || !tl.Active() {
-			return waiting("Branching", "timeline %s of database %q is not active yet", branch, id)
+			return progressing("Branching", "timeline %s of database %q is not active yet", branch, id)
 		}
 	}
 	_, err = store.Update(ctx, ownerID, func(s *registry.State) error {
@@ -198,7 +276,7 @@ func (r *ClusterReconciler) replaceCache(ctx context.Context, cl *api.NeonCluste
 	if _, err := store.Update(ctx, ownerID, func(s *registry.State) error { delete(s.Claims, "pageserver"); return nil }); err != nil {
 		return err
 	}
-	return waiting("ReplacingCache", "the pageserver volume is gone, a new one is filled from object storage and the safekeeper")
+	return progressing("ReplacingCache", "the pageserver volume is gone, a new one is filled from object storage and the safekeeper")
 }
 
 func (r *ClusterReconciler) stopPods(ctx context.Context, cl *api.NeonCluster, match func(*corev1.Pod) bool) error {
@@ -214,7 +292,7 @@ func (r *ClusterReconciler) stopPods(ctx context.Context, cl *api.NeonCluster, m
 	}
 	state, err := workload.EnsureStopped(ctx, r.Client, stop)
 	if err == nil && state != workload.Stopped {
-		return waiting("Stopping", "waiting for %d pods to terminate, first %s on node %s", len(stop), stop[0].Name, stop[0].Spec.NodeName)
+		return progressing("Stopping", "waiting for %d pods to terminate, first %s on node %s", len(stop), stop[0].Name, stop[0].Spec.NodeName)
 	}
 	return err
 }
@@ -226,7 +304,7 @@ func (r *ClusterReconciler) delete(ctx context.Context, cl *api.NeonCluster) (bo
 	}
 	for _, db := range dbs.Items {
 		if db.Spec.ClusterRef == cl.Name {
-			return false, waiting("DatabasesExist", "deletion waits for NeonDatabase %q", db.Name)
+			return false, progressing("DatabasesExist", "deletion waits for NeonDatabase %q", db.Name)
 		}
 	}
 	if err := r.stopPods(ctx, cl, func(*corev1.Pod) bool { return true }); err != nil {
@@ -335,10 +413,10 @@ func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonClust
 		Command:      neon.SafekeeperCommand(cfg, safekeeperName(cl.Name), brokerName(cl.Name)),
 		VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data", SubPath: "data"}},
 	})
-	if state, _, err := workload.EnsureRunning(ctx, r.Client, cl, sk, digest(creds, public)); err != nil {
+	if state, live, err := workload.EnsureRunning(ctx, r.Client, cl, sk, digest(creds, public)); err != nil {
 		return err
 	} else if state != workload.Ready {
-		return waiting("SafekeeperNotReady", "safekeeper is %s", state)
+		return notReady("SafekeeperNotReady", "safekeeper", state, live)
 	}
 
 	upcall := fmt.Sprintf("%s/%s/%s/%d/", r.Config.UpcallURL, cl.Namespace, cl.Name, st.Epoch)
@@ -361,10 +439,17 @@ func (r *ClusterReconciler) ensureStorage(ctx context.Context, cl *api.NeonClust
 			LocalObjectReference: corev1.LocalObjectReference{Name: conf.Name}, Key: "safekeeper-token"}}}},
 	})
 	pspod.Spec.Volumes = append(pspod.Spec.Volumes, corev1.Volume{Name: "config", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: conf.Name}}})
-	if state, _, err := workload.EnsureRunning(ctx, r.Client, cl, pspod, digest(creds, public, files["pageserver.toml"])); err != nil {
+	if state, live, err := workload.EnsureRunning(ctx, r.Client, cl, pspod, digest(creds, public, files["pageserver.toml"])); err != nil {
 		return err
 	} else if state != workload.Ready {
-		return waiting("PageserverNotReady", "pageserver is %s", state)
+		return notReady("PageserverNotReady", "pageserver", state, live)
+	}
+	if c, err := r.component(ctx, cl, "broker"); err != nil {
+		return err
+	} else if c.Message != "" {
+		return failing("BrokerNotReady", "broker: %s", c.Message)
+	} else if !c.Ready {
+		return progressing("BrokerNotReady", "broker is %s", workload.Starting)
 	}
 	return nil
 }

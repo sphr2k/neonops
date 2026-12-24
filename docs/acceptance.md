@@ -44,6 +44,7 @@ The implementation must behave this way because each case can destroy data. Thes
 | Storage access | Without a token the management APIs and the data ports refuse, `/metrics` answers. A Pod outside the cluster's components cannot reach the broker or the internal compute port. |
 | Branch | Contains every acknowledged commit. Parent and child diverge without affecting each other. |
 | Point in time | Contains the last commit before the requested time and none after it, also for a time before a branch or recovery. |
+| Failed dump | `LastBackupSucceeded` is False and the phase `Degraded`. The database stays `Ready`. |
 | Dump | Contents equal the source at the time of the dump. The Service opens only after the import. |
 | Deletion | `Delete` waits for dependent branches, then removes the remote objects of that database only. |
 | Total loss | Branches survive the recovery drill with their own history. |

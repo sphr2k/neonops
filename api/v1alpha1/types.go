@@ -5,12 +5,30 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Condition types shared by both resources.
+// Condition types. True is always good.
 const (
-	Ready            = "Ready"
-	Progressing      = "Progressing"
-	RecoveryRequired = "RecoveryRequired"
-	Degraded         = "Degraded"
+	Ready = "Ready"
+	// Available, LastBackupSucceeded and ContinuousArchiving belong to a NeonDatabase.
+	Available           = "Available"
+	LastBackupSucceeded = "LastBackupSucceeded"
+	ContinuousArchiving = "ContinuousArchiving"
+	// ObjectStorageReachable belongs to a NeonCluster.
+	ObjectStorageReachable = "ObjectStorageReachable"
+)
+
+// Phase sums up the status for people. Everything else reads conditions.
+// +kubebuilder:validation:Enum=Deleting;RecoveryRequired;Blocked;Failing;Waiting;Progressing;Degraded;Ready
+type Phase string
+
+const (
+	PhaseDeleting         Phase = "Deleting"
+	PhaseRecoveryRequired Phase = "RecoveryRequired"
+	PhaseBlocked          Phase = "Blocked"
+	PhaseFailing          Phase = "Failing"
+	PhaseWaiting          Phase = "Waiting"
+	PhaseProgressing      Phase = "Progressing"
+	PhaseDegraded         Phase = "Degraded"
+	PhaseReady            Phase = "Ready"
 )
 
 // CredentialsEndpoint issues short-lived S3 credentials for a Kubernetes identity.
@@ -86,11 +104,24 @@ type NeonClusterSpec struct {
 	Bootstrap Bootstrap  `json:"bootstrap"`
 }
 
+// Component is one storage process.
+type Component struct {
+	Name    string `json:"name"`
+	Ready   bool   `json:"ready"`
+	Message string `json:"message,omitempty"`
+}
+
 type NeonClusterStatus struct {
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	Phase Phase `json:"phase,omitempty"`
+	// Message explains the phase. It is empty while everything is in order.
+	Message            string `json:"message,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
 	// Epoch is the ownership epoch recorded in the remote registry.
 	Epoch           int64  `json:"epoch,omitempty"`
 	ActiveRequestID string `json:"activeRequestID,omitempty"`
+	// +listType=map
+	// +listMapKey=name
+	Components []Component `json:"components,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
@@ -99,9 +130,10 @@ type NeonClusterStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
-// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
+// +kubebuilder:printcolumn:name="Status",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Epoch",type=integer,JSONPath=`.status.epoch`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 40 && self.metadata.name.matches('^[a-z]([a-z0-9-]*[a-z0-9])?$')",message="name must be a DNS label of at most 40 characters"
 type NeonCluster struct {
 	metav1.TypeMeta   `json:",inline"`
@@ -170,14 +202,39 @@ type NeonDatabaseSpec struct {
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
 }
 
-type NeonDatabaseStatus struct {
-	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
-	TenantID           string `json:"tenantID,omitempty"`
-	TimelineID         string `json:"timelineID,omitempty"`
+// Connection is where applications connect. The credentials are in the Secret.
+type Connection struct {
+	Host       string `json:"host"`
+	Port       int32  `json:"port"`
+	Database   string `json:"database"`
+	SecretName string `json:"secretName"`
+}
+
+// Recovery is what survives the loss of all local volumes.
+type Recovery struct {
+	// RecoverableTime covers every commit acknowledged up to then.
+	RecoverableTime *metav1.Time `json:"recoverableTime,omitempty"`
 	// RecoverableLSN is the last position known to be in object storage. Later commits are lost with the local volumes.
 	RecoverableLSN string `json:"recoverableLSN,omitempty"`
-	// RecoverableLSNTime is when RecoverableLSN was measured.
-	RecoverableLSNTime *metav1.Time `json:"recoverableLSNTime,omitempty"`
+}
+
+type BackupStatus struct {
+	// LastSuccessTime is when the newest successful dump finished.
+	LastSuccessTime *metav1.Time `json:"lastSuccessTime,omitempty"`
+	// LastAttemptTime is when the newest dump was scheduled.
+	LastAttemptTime *metav1.Time `json:"lastAttemptTime,omitempty"`
+}
+
+type NeonDatabaseStatus struct {
+	Phase Phase `json:"phase,omitempty"`
+	// Message explains the phase. It is empty while everything is in order.
+	Message            string        `json:"message,omitempty"`
+	ObservedGeneration int64         `json:"observedGeneration,omitempty"`
+	TenantID           string        `json:"tenantID,omitempty"`
+	TimelineID         string        `json:"timelineID,omitempty"`
+	Connection         *Connection   `json:"connection,omitempty"`
+	Recovery           *Recovery     `json:"recovery,omitempty"`
+	Backup             *BackupStatus `json:"backup,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
@@ -186,9 +243,11 @@ type NeonDatabaseStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=`.spec.clusterRef`
-// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
-// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
+// +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
+// +kubebuilder:printcolumn:name="Status",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Last Backup",type=date,JSONPath=`.status.backup.lastSuccessTime`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 40 && self.metadata.name.matches('^[a-z]([a-z0-9-]*[a-z0-9])?$')",message="name must be a DNS label of at most 40 characters"
 type NeonDatabase struct {
 	metav1.TypeMeta   `json:",inline"`

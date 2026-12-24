@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -13,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -47,61 +50,143 @@ type Config struct {
 	NewObjects func(registry.S3Config) registry.Objects
 }
 
-// stateError stops a reconcile with a specific condition instead of a generic failure.
+// stateError stops a reconcile with a phase that says who has to act.
 type stateError struct {
+	phase           api.Phase
 	reason, message string
-	// recovery means only an administrator can resolve this.
-	recovery bool
-	// waiting means normal progress, retried soon.
-	waiting bool
 }
 
 func (e *stateError) Error() string { return e.reason + ": " + e.message }
 
-func waiting(reason, format string, a ...any) error {
-	return &stateError{reason: reason, message: fmt.Sprintf(format, a...), waiting: true}
-}
-func blocked(reason, format string, a ...any) error {
-	return &stateError{reason: reason, message: fmt.Sprintf(format, a...)}
-}
-func needsRecovery(reason, format string, a ...any) error {
-	return &stateError{reason: reason, message: fmt.Sprintf(format, a...), recovery: true}
+func stop(phase api.Phase, reason, format string, a []any) error {
+	return &stateError{phase, reason, fmt.Sprintf(format, a...)}
 }
 
-// classify turns any reconcile error into conditions. It returns when to look again.
-func classify(err error, generation int64, conditions *[]metav1.Condition) time.Duration {
-	state := &stateError{reason: "Reconciled", message: "all components are verified"}
-	next := steadyInterval
+// waiting is for something that does not exist yet and that the operator does not create itself.
+func waiting(reason, format string, a ...any) error {
+	return stop(api.PhaseWaiting, reason, format, a)
+}
+func progressing(reason, format string, a ...any) error {
+	return stop(api.PhaseProgressing, reason, format, a)
+}
+func failing(reason, format string, a ...any) error {
+	return stop(api.PhaseFailing, reason, format, a)
+}
+func blocked(reason, format string, a ...any) error {
+	return stop(api.PhaseBlocked, reason, format, a)
+}
+func needsRecovery(reason, format string, a ...any) error {
+	return stop(api.PhaseRecoveryRequired, reason, format, a)
+}
+
+// classify turns any reconcile error into a phase and says when to look again.
+func classify(err error) (*stateError, time.Duration) {
+	var state *stateError
 	var claim *workload.ClaimError
 	var conflict *workload.ConflictError
+	var outage *registry.UnavailableError
 	switch {
 	case err == nil:
+		return &stateError{api.PhaseReady, "Reconciled", "all components are verified"}, steadyInterval
 	case errors.As(err, &state):
-		next = pollInterval
-		if !state.waiting {
-			next = steadyInterval / 2
-		}
 	case errors.As(err, &claim):
-		state, next = &stateError{reason: "ClaimLost", message: err.Error(), recovery: true}, steadyInterval/2
+		state = &stateError{api.PhaseRecoveryRequired, "ClaimLost", claim.Error()}
 	case errors.Is(err, registry.ErrNotOwner):
-		state, next = &stateError{reason: "ForeignOwner", message: err.Error(), recovery: true}, steadyInterval/2
+		state = &stateError{api.PhaseRecoveryRequired, "ForeignOwner", err.Error()}
 	case errors.As(err, &conflict):
-		state, next = &stateError{reason: "ResourceConflict", message: err.Error()}, steadyInterval/2
+		state = &stateError{api.PhaseBlocked, "ResourceConflict", conflict.Error() + ", delete it or choose another name"}
+	case errors.As(err, &outage):
+		state = &stateError{api.PhaseFailing, "ObjectStorageUnavailable", outage.Error()}
+	// The cache was behind, or somebody else changed the object at the same time.
+	case apierrors.IsConflict(err), apierrors.IsAlreadyExists(err), errors.Is(err, registry.ErrConflict):
+		state = &stateError{api.PhaseProgressing, "Conflict", "an object was changed at the same time, trying again"}
 	default:
-		state, next = &stateError{reason: "Error", message: err.Error()}, 10*time.Second
+		state = &stateError{api.PhaseFailing, "Error", err.Error()}
 	}
-	set := func(kind string, on bool) {
-		status := metav1.ConditionFalse
-		if on {
-			status = metav1.ConditionTrue
+	switch state.phase {
+	case api.PhaseWaiting, api.PhaseProgressing:
+		return state, pollInterval
+	case api.PhaseFailing:
+		return state, 10 * time.Second
+	default:
+		return state, steadyInterval / 2
+	}
+}
+
+func setCondition(conditions *[]metav1.Condition, generation int64, kind string, status metav1.ConditionStatus, reason, message string) {
+	meta.SetStatusCondition(conditions, metav1.Condition{Type: kind, Status: status, Reason: reason, Message: message, ObservedGeneration: generation})
+}
+
+// sideConditions degrade a working database without touching Ready.
+var sideConditions = []struct{ kind, prefix string }{
+	{api.LastBackupSucceeded, "backup: "},
+	{api.ContinuousArchiving, "archiving: "},
+}
+
+// summarize sets Ready and derives phase and message from the reconcile error and the other conditions.
+func summarize(err error, deleting bool, generation int64, conditions *[]metav1.Condition) (*stateError, time.Duration) {
+	state, next := classify(err)
+	ready := metav1.ConditionFalse
+	if err == nil {
+		ready = metav1.ConditionTrue
+	}
+	setCondition(conditions, generation, api.Ready, ready, state.reason, state.message)
+	if deleting {
+		return &stateError{api.PhaseDeleting, state.reason, state.message}, next
+	}
+	if err != nil {
+		return state, next
+	}
+	state.message = ""
+	for _, side := range sideConditions {
+		c := meta.FindStatusCondition(*conditions, side.kind)
+		if c == nil || c.Status != metav1.ConditionFalse {
+			continue
 		}
-		meta.SetStatusCondition(conditions, metav1.Condition{Type: kind, Status: status, Reason: state.reason, Message: state.message, ObservedGeneration: generation})
+		if state.message == "" {
+			state.phase, state.reason = api.PhaseDegraded, c.Reason
+		} else {
+			state.message += "; "
+		}
+		state.message += side.prefix + c.Message
 	}
-	set(api.Ready, err == nil)
-	set(api.Progressing, err != nil && state.waiting)
-	set(api.RecoveryRequired, err != nil && state.recovery)
-	set(api.Degraded, err != nil && !state.waiting && !state.recovery)
-	return next
+	return state, next
+}
+
+// announce writes events for a changed phase and for conditions that say more than the phase.
+func announce(rec events.EventRecorder, obj client.Object, old api.Phase, state *stateError, before, after []metav1.Condition) {
+	event := func(warning bool, reason, note string) {
+		kind := corev1.EventTypeNormal
+		if warning {
+			kind = corev1.EventTypeWarning
+		}
+		// The API rejects longer notes.
+		rec.Eventf(obj, nil, kind, reason, "Reconcile", "%.1000s", note)
+	}
+	changed := old != state.phase
+	if changed {
+		note := string(state.phase)
+		if state.message != "" {
+			note += ": " + state.message
+		}
+		warning := slices.Contains([]api.Phase{api.PhaseRecoveryRequired, api.PhaseBlocked, api.PhaseFailing, api.PhaseDegraded}, state.phase)
+		event(warning, state.reason, note)
+	}
+	if state.phase == api.PhaseDeleting {
+		return
+	}
+	for _, c := range after {
+		was := meta.FindStatusCondition(before, c.Type)
+		// The phase covers Ready and the first value of every condition.
+		if c.Type == api.Ready || was == nil || was.Status == c.Status {
+			continue
+		}
+		bad := c.Status == metav1.ConditionFalse
+		if changed && (bad && strings.Contains(state.message, c.Message) || !bad && state.phase == api.PhaseReady) {
+			continue
+		}
+		event(bad, c.Reason, fmt.Sprintf("%s is %s: %s", c.Type, c.Status, c.Message))
+	}
 }
 
 func secretValues(ctx context.Context, c client.Client, ns, name string, keys ...string) ([]string, error) {

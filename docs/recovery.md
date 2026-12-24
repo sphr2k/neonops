@@ -2,7 +2,7 @@
 
 ## Durability boundary
 
-A normal restart retains local WAL. A cold restore has only the remote objects available. A successful SQL commit can precede remote persistence. Never advertise zero data loss. Report the last verified recoverable LSN and the evidence time for each timeline. Report unknown when evidence is unavailable. A file listing or the age of the last checkpoint alone cannot establish an RPO.
+A normal restart retains local WAL. A cold restore has only the remote objects available. A successful SQL commit can precede remote persistence. Never advertise zero data loss. Report [`recoverableTime`](spec.md#conditions-of-a-neondatabase) and the last confirmed position for each database. Report unknown when evidence is unavailable. A file listing or the age of the last checkpoint alone cannot establish an RPO.
 
 The first implementation must prove recovery through a consistent remote pageserver index and its referenced layers. Count newer archived WAL only after demonstrating continuous, valid replay through the claimed LSN on the pinned build. If the safekeeper cannot be bootstrapped consistently at that point, keep compute offline. Recovery is an integration gate, not a capability inferred from S3 support.
 

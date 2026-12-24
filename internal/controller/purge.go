@@ -43,7 +43,7 @@ func (r *DatabaseReconciler) purge(ctx context.Context, db *api.NeonDatabase, cl
 	if shared {
 		err = purgeTimelines(ctx, s, st.OwnerID, e)
 	} else if err = s.ps.DeleteTenant(ctx, e.TenantID); err != nil && !errors.Is(err, neon.ErrNotFound) {
-		err = waiting("DeletingData", "%v", err)
+		err = progressing("DeletingData", "%v", err)
 	} else {
 		err = nil
 	}
@@ -52,7 +52,7 @@ func (r *DatabaseReconciler) purge(ctx context.Context, db *api.NeonDatabase, cl
 	}
 	for _, t := range e.Timelines() {
 		if err := s.sk.DeleteTimeline(ctx, e.TenantID, t); err != nil && !errors.Is(err, neon.ErrNotFound) {
-			return waiting("DeletingData", "%v", err)
+			return progressing("DeletingData", "%v", err)
 		}
 	}
 	_, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error {
@@ -71,9 +71,9 @@ func purgeTimelines(ctx context.Context, s *storage, ownerID string, e registry.
 	}
 	for _, t := range e.Timelines() {
 		if err := s.ps.DeleteTimeline(ctx, e.TenantID, t); err == nil {
-			return waiting("DeletingData", "timeline %s is being deleted", t)
+			return progressing("DeletingData", "timeline %s is being deleted", t)
 		} else if !errors.Is(err, neon.ErrNotFound) {
-			return waiting("DeletingData", "%v", err)
+			return progressing("DeletingData", "%v", err)
 		}
 	}
 	return nil
