@@ -1,6 +1,7 @@
 name: CI
 on:
   pull_request:
+    # The title sets the version.
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
@@ -8,8 +9,7 @@ permissions:
   contents: write
   packages: write
   id-token: write
+  attestations: read
 jobs:
-  go:
-    uses: sphr2k/ci/.github/workflows/go.yml@a92e01cea74f98789f4cb2b07950fac9fbfe1d66
-    with:
-      images: ./cmd/neonops
+  ci:
+    uses: sphr2k/ci/.github/workflows/product.yml@main
