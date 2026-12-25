@@ -10,6 +10,6 @@ permissions:
   id-token: write
 jobs:
   go:
-    uses: sphr2k/ci/.github/workflows/go.yml@28d276963341eec7c09e062300585b40ec0e72ba
+    uses: sphr2k/ci/.github/workflows/go.yml@a92e01cea74f98789f4cb2b07950fac9fbfe1d66
     with:
       images: ./cmd/neonops
