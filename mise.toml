@@ -8,7 +8,7 @@ go = "1.27.5"
 ko = "0.19.2"
 gotestsum = "1.13.0"
 golangci-lint = "2.16.0"
-"github:kubernetes-sigs/controller-tools" = "0.20.1"
+"github:kubernetes-sigs/controller-tools" = "v0.23.0"
 [tasks.test]
 run = "gotestsum -- -race -count=1 ./..."
 
