@@ -1,0 +1,11 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Only what is special here. The rules for every repository are in .github/renovate/config.json of sphr2k/ci.",
+  "packageRules": [
+    {
+      "description": "controller-runtime 0.25 does not compile with Kubernetes 0.38. Remove the limit once a release uses it.",
+      "matchPackageNames": ["/^k8s\\.io//"],
+      "allowedVersions": "<0.38.0"
+    }
+  ]
+}
