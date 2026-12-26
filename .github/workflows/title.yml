@@ -1,0 +1,9 @@
+name: Title
+# A file of its own: an edit of the title must not start CI again.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+permissions: {}
+jobs:
+  ci:
+    uses: sphr2k/ci/.github/workflows/title.yml@main
