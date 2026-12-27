@@ -2,35 +2,6 @@
 
 lockfile_version = 5
 
-[[tools."github:kubernetes-sigs/controller-tools"]]
-version = "0.23.0"
-backend = "github:kubernetes-sigs/controller-tools"
-specifiers = ["v0.23.0"]
-
-[tools."github:kubernetes-sigs/controller-tools"."platforms.linux-arm64"]
-checksum = "sha256:9610184a2bc4b7f6f680e0d558f7976848f745ba3eeb3feb2340fbe15e96ce02"
-checksum_source = "mise-versions"
-url = "https://github.com/kubernetes-sigs/controller-tools/releases/download/v0.23.0/controller-gen-linux-arm64"
-url_api = "https://api.github.com/repos/kubernetes-sigs/controller-tools/releases/assets/644519140"
-
-[tools."github:kubernetes-sigs/controller-tools"."platforms.linux-x64"]
-checksum = "sha256:849fc06f331c18ea4dcffd3f9c7e0d8d4a51013b57bbe60bc726fc125f9784a3"
-checksum_source = "mise-versions"
-url = "https://github.com/kubernetes-sigs/controller-tools/releases/download/v0.23.0/controller-gen-linux-amd64"
-url_api = "https://api.github.com/repos/kubernetes-sigs/controller-tools/releases/assets/644519134"
-
-[tools."github:kubernetes-sigs/controller-tools"."platforms.macos-arm64"]
-checksum = "sha256:4ac93bd254c07adabf6f6f88524da690f07b6004305a00ff37571ea6224ee944"
-checksum_source = "mise-versions"
-url = "https://github.com/kubernetes-sigs/controller-tools/releases/download/v0.23.0/controller-gen-darwin-arm64"
-url_api = "https://api.github.com/repos/kubernetes-sigs/controller-tools/releases/assets/644519132"
-
-[tools."github:kubernetes-sigs/controller-tools"."platforms.macos-x64"]
-checksum = "sha256:f7e377ab51caa7eb6afba9095f268d22f7c9ffc9eb438969839c7186ec2a17e1"
-checksum_source = "mise-versions"
-url = "https://github.com/kubernetes-sigs/controller-tools/releases/download/v0.23.0/controller-gen-darwin-amd64"
-url_api = "https://api.github.com/repos/kubernetes-sigs/controller-tools/releases/assets/644519123"
-
 [[tools.go]]
 version = "1.27.5"
 backend = "core:go"
@@ -51,6 +22,11 @@ url = "https://dl.google.com/go/go1.27.5.darwin-arm64.tar.gz"
 [tools.go."platforms.macos-x64"]
 checksum = "sha256:830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"
 url = "https://dl.google.com/go/go1.27.5.darwin-amd64.tar.gz"
+
+[[tools."go:sigs.k8s.io/controller-tools/cmd/controller-gen"]]
+version = "0.23.0"
+backend = "go:sigs.k8s.io/controller-tools/cmd/controller-gen"
+specifiers = ["0.23.0"]
 
 [[tools.golangci-lint]]
 version = "2.16.0"
