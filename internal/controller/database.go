@@ -85,6 +85,7 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			err = unavailable
 		}
 		r.observeBackup(ctx, db)
+		r.observeIntegrity(ctx, db)
 	}
 	state, next := summarize(err, db.DeletionTimestamp != nil, db.Generation, &db.Status.Conditions)
 	db.Status.Phase, db.Status.Message, db.Status.ObservedGeneration = state.phase, state.message, db.Generation

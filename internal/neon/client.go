@@ -111,7 +111,11 @@ func (c client) do(ctx context.Context, method, path string, in, out any) error 
 	if res.StatusCode/100 != 2 {
 		return fmt.Errorf("%s %s: %d %.300s", method, path, res.StatusCode, strings.TrimSpace(string(data)))
 	}
-	if out == nil {
+	switch out := out.(type) {
+	case nil:
+		return nil
+	case *[]byte:
+		*out = data
 		return nil
 	}
 	return json.Unmarshal(data, out)
@@ -213,6 +217,22 @@ func (c *Safekeeper) Timeline(ctx context.Context, tenant, timeline string) (*WA
 		return nil, err
 	}
 	return w, nil
+}
+
+// CorruptionDetected says whether the pageserver reported damaged data in a timeline.
+// Neon tells this only in a metric, and forgets it when the safekeeper restarts.
+func (c *Safekeeper) CorruptionDetected(ctx context.Context, tenant, timeline string) (bool, error) {
+	var metrics []byte
+	if err := c.do(ctx, http.MethodGet, "/metrics", nil, &metrics); err != nil {
+		return false, err
+	}
+	series := fmt.Sprintf("safekeeper_ps_corruption_detected{tenant_id=%q,timeline_id=%q} ", tenant, timeline)
+	for line := range strings.Lines(string(metrics)) {
+		if value, ok := strings.CutPrefix(line, series); ok {
+			return strings.TrimSpace(value) != "0", nil
+		}
+	}
+	return false, ErrNotFound
 }
 
 // DeleteTimeline removes the local and archived WAL of a timeline. Repeating it is safe.

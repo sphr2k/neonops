@@ -2,6 +2,10 @@ package neon
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -24,4 +28,23 @@ func TestVerifyRemoteTimeline(t *testing.T) {
 	check("a__1-0000000a is missing")
 	b.Set(p+"a__1-0000000a", "x")
 	check("")
+}
+
+func TestCorruptionDetected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `# TYPE safekeeper_ps_corruption_detected gauge
+safekeeper_ps_corruption_detected{tenant_id="t",timeline_id="good"} 0
+safekeeper_ps_corruption_detected{tenant_id="t",timeline_id="bad"} 1
+`)
+	}))
+	defer srv.Close()
+	for timeline, want := range map[string]struct {
+		corrupt bool
+		err     error
+	}{"good": {false, nil}, "bad": {true, nil}, "unknown": {false, ErrNotFound}} {
+		got, err := NewSafekeeper(srv.URL, "").CorruptionDetected(context.Background(), "t", timeline)
+		if got != want.corrupt || !errors.Is(err, want.err) {
+			t.Errorf("%s: %v %v", timeline, got, err)
+		}
+	}
 }

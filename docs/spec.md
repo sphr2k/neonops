@@ -256,13 +256,26 @@ status:
 | --- | --- |
 | `Available` | Can the application connect now? Verified by a login through the Service, also while the operator is stuck elsewhere, for example because object storage is unreachable. |
 | `Ready` | Is it available and is the configuration of the database applied? |
+| `DataIntact` | Has Neon found no damaged data? `False` stays until a person [takes it back](#damaged-data). `Unknown` before the first answer of the safekeeper. |
 | `UsersReady` | Can every declared user log in with its access? |
 | `LastBackupSucceeded` | Did the newest finished dump succeed? `Unknown` before the first one. `False` also when a dump cannot start. |
 | `ContinuousArchiving` | Do commits reach object storage? `False` once a commit position has been waiting for 15 minutes. |
 
-Users, backups and archiving do not change `Ready`. They turn the phase to `Degraded`.
+Damaged data, users, backups and archiving do not change `Ready`. They turn the phase to `Degraded`.
 
 `recoverableTime` is the promise behind archiving: every commit acknowledged up to then survives the loss of all local volumes. The operator notes the end of the WAL together with the time, and publishes that time once the pageserver confirms the position in object storage. It never derives it from the age of a file.
+
+#### Damaged data
+
+The pageserver reports a timeline when it cannot process its WAL or rebuild its pages. The operator reads this from the metric `safekeeper_ps_corruption_detected` and stops or repairs nothing. The log of the pageserver has the details in lines with `CRITICAL`. Restore a state from before the damage into a new `databaseID`, as a [past state or from a dump](#branches-point-in-time-recovery-and-dumps).
+
+Neon forgets the report when the safekeeper restarts, the condition does not. If the report turned out to be harmless, restart the safekeeper and clear the conditions. The operator then checks all of them again:
+
+```sh
+kubectl patch neondatabase orders --subresource=status --type=merge -p '{"status":{"conditions":[]}}'
+```
+
+`pageserver_local_data_loss_suspected` is not used. It is also set after an ordinary replacement of the cache volume.
 
 ### Status of a NeonCluster
 
