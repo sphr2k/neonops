@@ -8,8 +8,9 @@ import (
 // Condition types. True is always good.
 const (
 	Ready = "Ready"
-	// Available, UsersReady, LastBackupSucceeded and ContinuousArchiving belong to a NeonDatabase.
+	// Available, DataIntact, UsersReady, LastBackupSucceeded and ContinuousArchiving belong to a NeonDatabase.
 	Available           = "Available"
+	DataIntact          = "DataIntact"
 	UsersReady          = "UsersReady"
 	LastBackupSucceeded = "LastBackupSucceeded"
 	ContinuousArchiving = "ContinuousArchiving"

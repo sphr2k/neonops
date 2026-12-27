@@ -32,6 +32,7 @@ func TestSummarize(t *testing.T) {
 		"degraded": {nil, false, []metav1.Condition{archiving}, api.PhaseDegraded, "ArchivingLate", "archiving: late"},
 		"both":     {nil, false, []metav1.Condition{archiving, backup}, api.PhaseDegraded, "DumpFailed", "backup: Job x failed; archiving: late"},
 		"users":    {nil, false, []metav1.Condition{{Type: api.UsersReady, Status: metav1.ConditionFalse, Reason: "UserConflict", Message: "a: b"}}, api.PhaseDegraded, "UserConflict", "users: a: b"},
+		"damaged":  {nil, false, []metav1.Condition{backup, {Type: api.DataIntact, Status: metav1.ConditionFalse, Reason: "CorruptionDetected", Message: "x"}}, api.PhaseDegraded, "CorruptionDetected", "data: x; backup: Job x failed"},
 		"error":    {blocked("A", "b"), false, []metav1.Condition{backup}, api.PhaseBlocked, "A", "b"},
 		"deleting": {needsRecovery("A", "b"), true, nil, api.PhaseDeleting, "A", "b"},
 		"claim":    {&workload.ClaimError{Name: "c", Problem: "is missing"}, false, nil, api.PhaseRecoveryRequired, "ClaimLost", `claim "c" is missing`},
@@ -68,6 +69,31 @@ func TestAdvance(t *testing.T) {
 	} {
 		if next, reached := advance(tc.pending, tc.end, tc.confirmed); next != tc.next || reached != tc.reached {
 			t.Errorf("%s: %+v %+v", name, next, reached)
+		}
+	}
+}
+
+func TestSetIntegrity(t *testing.T) {
+	away := errors.New("safekeeper is away")
+	for name, tc := range map[string]struct {
+		old     metav1.ConditionStatus
+		corrupt bool
+		err     error
+		want    metav1.ConditionStatus
+	}{
+		"first answer":            {"", false, nil, metav1.ConditionTrue},
+		"no answer yet":           {"", false, away, metav1.ConditionUnknown},
+		"damaged":                 {metav1.ConditionTrue, true, nil, metav1.ConditionFalse},
+		"no answer":               {metav1.ConditionTrue, false, away, metav1.ConditionTrue},
+		"forgotten after restart": {metav1.ConditionFalse, false, nil, metav1.ConditionFalse},
+	} {
+		var conditions []metav1.Condition
+		if tc.old != "" {
+			setCondition(&conditions, 1, api.DataIntact, tc.old, "Old", "")
+		}
+		setIntegrity(&conditions, 1, tc.corrupt, tc.err)
+		if got := meta.FindStatusCondition(conditions, api.DataIntact); got == nil || got.Status != tc.want {
+			t.Errorf("%s: %+v", name, got)
 		}
 	}
 }
