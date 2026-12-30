@@ -3,6 +3,7 @@ package workload
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -33,6 +34,13 @@ func TestPodReplacement(t *testing.T) {
 	// API defaults must not look like drift.
 	live := &corev1.Pod{}
 	_ = c.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "p"}, live)
+	// No time limit, and nothing else is tolerated.
+	if got, want := live.Spec.Tolerations, []corev1.Toleration{
+		{Key: "node.kubernetes.io/not-ready", Operator: "Exists", Effect: "NoExecute"},
+		{Key: "node.kubernetes.io/unreachable", Operator: "Exists", Effect: "NoExecute"},
+	}; !slices.Equal(got, want) {
+		t.Fatal(got)
+	}
 	live.Spec.DNSPolicy = corev1.DNSClusterFirst
 	live.Finalizers = []string{"test/hold"}
 	if err := c.Update(ctx, live); err != nil {

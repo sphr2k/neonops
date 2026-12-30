@@ -38,6 +38,25 @@ Persist intent before an external effect. Inspect the result, persist confirmati
 | Recover, fenced prior owner, matching epoch and intact remote evidence | Run the cold attachment protocol |
 | Missing state with existing runtime objects, ambiguous reads or absent required timeline | Stop without initializing or overwriting anything |
 
+### Lost node
+
+Pageserver, safekeeper and compute Pods stay on a node that is `not-ready` or `unreachable`, for as long as that lasts. Kubernetes would otherwise evict them after five minutes. That does not help: a local volume cannot move, and the operator starts a replacement only after the old Pod is gone, which a node without connection cannot confirm. The Service of a database accepts no new connections during that time. When the node returns, the same processes continue. `kubectl drain` works as before. Broker and operator are Deployments, keep the default and move to another node.
+
+A node that never comes back is retired by hand:
+
+1. Switch the machine off and make sure that it stays off. Only this fences the old processes. Everything below merely removes objects from Kubernetes.
+2. Tell Kubernetes. It then deletes the Pods, and the operator creates new ones. Deleting the Node object has the same effect. The effect must be `NoExecute`.
+
+   ```sh
+   kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+   ```
+
+3. If a volume was on that node, its new Pod stays `Pending`. For the pageserver, delete its claim, the operator fills a new one. For the safekeeper, submit a [Recover request](spec.md#bootstrap-intent).
+
+If the machine is repaired, remove the taint once it has booted again.
+
+The first operator version with this behavior restarts every storage and compute Pod once.
+
 ### Cold attachment
 
 1. Withdraw SQL routing. Independently fence old compute, storage processes and the prior controller. For a destroyed host verify termination. For a partitioned host isolate power or access to clients and storage, including prior credentials. If exclusion cannot be established, stop. A Lease, Pod deletion, higher generation or successful CAS alone is insufficient.
