@@ -90,8 +90,8 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: request must not exceed limit
-                  rule: quantity(string(self.request)).compareTo(quantity(string(self.limit)))
-                    <= 0
+                  rule: '!has(self.request) || !has(self.limit) || quantity(string(self.request)).compareTo(quantity(string(self.limit)))
+                    <= 0'
               postgresVersion:
                 description: PostgresVersion is the major version. A database moves
                   to another instance for an upgrade.

@@ -119,8 +119,8 @@ spec:
                     type: object
                     x-kubernetes-validations:
                     - message: request must not exceed limit
-                      rule: quantity(string(self.request)).compareTo(quantity(string(self.limit)))
-                        <= 0
+                      rule: '!has(self.request) || !has(self.limit) || quantity(string(self.request)).compareTo(quantity(string(self.limit)))
+                        <= 0'
                 type: object
               storage:
                 description: S3Location is an S3-compatible bucket with an exclusive
