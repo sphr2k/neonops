@@ -356,7 +356,7 @@ try:
     client = Client("shop"); s = time.time(); apply(shop()); reason("neondatabase", "shop", "MoveFailed"); log(f"  failed after {time.time() - s:.0f}s:", status("neondatabase", "shop")["message"])
     assert instance("shop") == old and condition("neondatabase", "shop", "Available") == "True"; login("shop", "clerk", "clerk-1"); job = get("job", "shop-move")["metadata"]["uid"]
     time.sleep(45); assert job == get("job", "shop-move")["metadata"]["uid"] and ready("neondatabase", "shop")[1] == "MoveFailed"; log(f"  no commits for {client.stop():.0f}s, then no further attempt")
-    sql("shop", "drop table broken"); before = sql("shop", "select last_value from till.sales_id_seq"); then = sql("shop", "select to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"); time.sleep(2); sql("shop", "insert into marker values('shop-2')")
+    sql("shop", "drop table broken"); drawn = sql("shop", "select last_value from till.sales_id_seq"); earlier = sql("shop", "select to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"); time.sleep(2); sql("shop", "insert into marker values('shop-2')")
     client = Client("shop"); s = time.time(); k("delete", "job", "shop-move"); wait("upgrade", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop") == shared, status("neondatabase", "shop")), 600); time.sleep(3)
     log(f"  upgraded in {time.time() - s:.0f}s, no commits for {client.stop():.0f}s, {len(client.acked)} acknowledged and none lost")
 
@@ -364,11 +364,11 @@ try:
         wait("users", lambda: users_ready("shop")); assert sql("shop", "show server_version_num").startswith("19") and markers_of("shop") == ["shop-1", "shop-2"] and sql("shop", "select count(*) from till.sales") == "200000", markers_of("shop")
         as_user("shop", "buyer", "select count(*) from marker"); refused("permission denied", as_user, "shop", "buyer", "delete from marker"); refused("permission denied for database", login, "shop", None, None, host="inventory", name="inventory")
         clerk = lambda q: sh(*psql_cmd("shop", "clerk", "clerk-1"), "-c", q)
-        assert clerk("show statement_timeout") == "7s" and int(clerk("select nextval('till.sales_id_seq')")) > int(before); clerk("insert into ticks default values"); refused("permission denied", clerk, "select * from marker"); clerk("create table till.new(); drop table till.new")
+        assert clerk("show statement_timeout") == "7s" and int(clerk("select nextval('till.sales_id_seq')")) > int(drawn); clerk("insert into ticks default values"); refused("permission denied", clerk, "select * from marker"); clerk("create table till.new(); drop table till.new")
     intact(); assert pods == {d: pod_uid(d) for d in pods}; copies = lambda d: sql(d, "select string_agg(datallowconn::text, ' ') from pg_database where datname like 'shop.%'")
     assert copies("orders") == "false" and sql("orders", "select count(*) from pg_roles where rolname in ('shop', 'clerk', 'buyer')") == "0"; log("  ok, neighbours kept running and the old copy is closed")
-    apply(database("before", source={"databaseID": "shop", "time": then}, deletionPolicy="Delete")); reason("neondatabase", "before", "VersionMismatch"); k("delete", "neondatabase", "before", "--timeout=60s")
-    apply(database("before", postgresVersion=18, source={"databaseID": "shop", "time": then}, deletionPolicy="Delete")); wait("before", lambda: ready("neondatabase", "before"))
+    apply(database("before", source={"databaseID": "shop", "time": earlier}, deletionPolicy="Delete")); reason("neondatabase", "before", "VersionMismatch"); k("delete", "neondatabase", "before", "--timeout=60s")
+    apply(database("before", postgresVersion=18, source={"databaseID": "shop", "time": earlier}, deletionPolicy="Delete")); wait("before", lambda: ready("neondatabase", "before"))
     assert markers_of("before") == ["shop-1"] and sql("before", "select count(*) from pg_database where not datistemplate") == "2"; k("delete", "neondatabase", "before", "--timeout=180s"); log("  a point in time before the upgrade comes from the old instance")
 
     log("Move to an own instance while the operator dies, and back to the closed copy")
