@@ -455,7 +455,7 @@ try:
     log("  ok, a moved database takes its old copies along and nothing else")
     log("PASSED")
 except BaseException as e:
-    log("FAILED", type(e).__name__, e); diagnose()
+    log("FAILED", type(e).__name__, e, "in lines", *(f.lineno for f in traceback.extract_tb(e.__traceback__))); diagnose()
     if "--keep" not in sys.argv: cleanup()
     sys.exit(1)
 cleanup()
