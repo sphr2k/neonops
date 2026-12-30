@@ -338,6 +338,10 @@ func (r *DatabaseReconciler) finishMove(ctx context.Context, db *api.NeonDatabas
 	if at := r.confirmed(ctx, db, i.TenantID, i.TimelineID); at == nil || *at < end {
 		return progressing("Moving", "the copy is complete and on its way to object storage")
 	}
+	// The Job needed the old copy open.
+	if err := r.withServer(ctx, db.Namespace, e.Instance, func(pg *server) error { return pg.closeDatabase(ctx, closed(e, e.Suffix)) }); err != nil {
+		return err
+	}
 	if err := setMove(ctx, db, store, st.OwnerID, registry.Copying, func(e *registry.Database) {
 		e.Old = append(e.Old, registry.Copy{Instance: e.Instance, Suffix: e.Suffix, Since: e.Since, Until: e.Move.Until})
 		e.Instance, e.Since, e.Move = e.Move.To, "", nil
