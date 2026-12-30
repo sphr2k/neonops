@@ -32,9 +32,12 @@ type InstanceReconciler struct {
 	client.Client
 	Config   Config
 	Recorder events.EventRecorder
+	// trimmed holds for each timeline how far its archived WAL was deleted.
+	trimmed map[string]trimmed
 }
 
 func (r *InstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.trimmed = map[string]trimmed{}
 	return ctrl.NewControllerManagedBy(mgr).For(&api.NeonInstance{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).Owns(&corev1.Pod{}).
 		Watches(&api.NeonCluster{}, enqueue(r.Client, &api.NeonInstanceList{}, func(o, changed client.Object) bool {
 			return o.(*api.NeonInstance).Spec.ClusterRef == changed.GetName()
@@ -173,7 +176,13 @@ func (r *InstanceReconciler) run(ctx context.Context, ni *api.NeonInstance, cl *
 			return err
 		}
 	}
-	return r.closeReleased(ctx, ni.Name, pod, store, st)
+	if err := r.closeReleased(ctx, ni.Name, pod, store, st); err != nil {
+		return err
+	}
+	if ni.DeletionTimestamp == nil {
+		r.trimArchive(ctx, ni.Name, pod, s, st)
+	}
+	return nil
 }
 
 // closeReleased closes the databases whose NeonDatabase was deleted while the compute could not be reached.

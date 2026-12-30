@@ -126,10 +126,12 @@ func archivedWAL(st *registry.State, name string) ([]string, error) {
 	return prefixes, nil
 }
 
+// archivePage is how many archived objects one reconcile looks at.
+const archivePage = 1000
+
 // deleteArchive removes at most one listing at a time, so that a long archive does not hold up other databases.
 func deleteArchive(ctx context.Context, objects registry.Objects, prefix string) error {
-	const page = 1000
-	keys, err := objects.List(ctx, prefix, page)
+	keys, err := objects.List(ctx, prefix, archivePage)
 	if err != nil {
 		return err
 	}
@@ -138,7 +140,7 @@ func deleteArchive(ctx context.Context, objects registry.Objects, prefix string)
 			return err
 		}
 	}
-	if len(keys) == page {
+	if len(keys) == archivePage {
 		return progressing("DeletingData", "archived WAL is being deleted")
 	}
 	return nil

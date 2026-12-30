@@ -4,7 +4,7 @@ users, branch, point in time, dump, deletion, move, major upgrade, total loss.
 
 RustFS runs outside Kubernetes and is all that survives the loss. The pageserver
 volume is a 1 GiB filesystem, smaller than the database."""
-import base64, json, os, subprocess, sys, tempfile, threading, time, traceback
+import base64, json, os, re, subprocess, sys, tempfile, threading, time, traceback
 from datetime import datetime
 
 NAME, S3, NET = "neonops-e2e", "neonops-e2e-s3", "kind"
@@ -179,6 +179,12 @@ def cleanup():
 
 def markers_of(db): return sql(db, "select v from marker order by v").split()
 def objects(prefix): return s3(f"http://127.0.0.1:19000/databases?list-type=2&prefix={prefix.replace('/', '%2F')}").count("<Key>")
+
+
+def segments(name):
+    """The full WAL segments in the archive of an instance's current timeline."""
+    i = registry()["instances"][name]; prefix = f"home/safekeeper/{i['tenantID']}/{i['timelineID']}/"
+    return set(re.findall(f"<Key>{prefix}([0-9A-F]{{24}})</Key>", s3(f"http://127.0.0.1:19000/databases?list-type=2&prefix={prefix.replace('/', '%2F')}")))
 
 
 def outside(*a):
@@ -378,13 +384,20 @@ try:
     k("wait", f"neoninstance/{alone}", "--for=delete", "--timeout=120s"); assert copies("inventory") == "false" and pods == {d: pod_uid(d) for d in pods}; neighbours_apart("inventory", "shop"); log("  ok, the old copy did not collide")
 
     log("Load more data than the pageserver volume holds")
-    for i in range(16): sql("inventory", f"{'create table big as' if i == 0 else 'insert into big'} select g + {i}*200000 as id, (select string_agg(md5(random()::text||g||n), '') from generate_series(1,18) n) as p from generate_series(1,200000) g")
+    seen, begin = segments(shared), lsn(sql("inventory", "select pg_current_wal_flush_lsn()"))
+    for i in range(16): sql("inventory", f"{'create table big as' if i == 0 else 'insert into big'} select g + {i}*200000 as id, (select string_agg(md5(random()::text||g||n), '') from generate_series(1,18) n) as p from generate_series(1,200000) g"); seen |= segments(shared)
     check = "select count(*), sum(hashtext(p)::bigint), pg_size_pretty(pg_table_size('big')) from big"
     want = sql("inventory", check); log("  loaded", want)
     log("  cache:", sh("docker", "exec", f"{NAME}-control-plane", "df", "-h", "/mnt/cache").splitlines()[-1])
     sql("orders", "insert into marker values('orders-2')"); target = {d: lsn(sql(d, "select pg_current_wal_flush_lsn()")) for d in ids}; s = time.time()
     wait("remote durability", lambda: all(lsn(get("neondatabase", d)["status"]["recovery"]["recoverableLSN"]) >= target[d] for d in ids), 600)
     log(f"  recoverableLSN covers both databases after {time.time() - s:.0f}s")
+
+    log("Archived WAL that nothing needs any more")
+    seen |= segments(shared); written = (target["inventory"] >> 24) - (begin >> 24); log(f"  {written} segments written, {len(seen)} seen in the archive, {len(segments(shared))} there now"); assert len(seen) > written / 2; s = time.time()
+    wait("trimmed archive", lambda: (len(left := segments(shared)) <= 2, left), 900); left = segments(shared)
+    log(f"  {len(seen - left)} deleted, {len(left)} left after {time.time() - s:.0f}s"); assert sql("inventory", check) == want
+    print(sh("sh", "-c", "kubectl -n neonops-system logs deploy/neonops | grep 'archived WAL' | tail -20", check=False), flush=True)
 
     log("Lose only the pageserver volume")
     sql("inventory", "insert into marker values('only-in-wal')"); at = lsn(sql("inventory", "select pg_current_wal_flush_lsn()"))

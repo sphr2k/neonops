@@ -11,6 +11,7 @@ Use the real pinned images, with one instance on each supported PostgreSQL major
 | GitOps bootstrap | Apply resources in reverse order, then reapply. One tenant and timeline, stable Service and usable application login. No user-authored claims. |
 | Ordinary restart | Delete a compute Pod and restart each storage Pod gracefully. Keep PVC identities, mappings and committed marker rows. No cold takeover. |
 | Lost cache | Delete only the pageserver claim after a commit. No commit is lost, epoch and timelines stay the same. |
+| Archived WAL | After loading more data than the pageserver volume holds, the full segments of that load disappear from object storage. The scenarios after it still return the same data. |
 | Total loss | Pass the [recovery drill](#whole-cluster-recovery-drill) on a pageserver volume smaller than the database. |
 
 ## Safety behavior

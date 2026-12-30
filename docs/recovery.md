@@ -6,6 +6,12 @@ A normal restart retains local WAL. A cold restore has only the remote objects a
 
 The first implementation must prove recovery through a consistent remote pageserver index and its referenced layers. Count newer archived WAL only after demonstrating continuous, valid replay through the claimed LSN on the pinned build. If the safekeeper cannot be bootstrapped consistently at that point, keep compute offline. Recovery is an integration gate, not a capability inferred from S3 support.
 
+### Archived WAL
+
+A segment is deleted only if it lies entirely below the lowest of four positions: `remote_consistent_lsn`, `backup_lsn` and `commit_lsn` of the safekeeper, and `remote_consistent_lsn_visible` of the pageserver. Everything below is in the layers of the remote index. A new pageserver volume, a cold attachment, a branch and a point in time read those layers, and WAL only from that position on. A replication slot may read older WAL, so an instance that has one is skipped.
+
+Nothing is deleted if a position is missing or zero, or if the pageserver, the safekeeper or the compute does not answer. Partial segments and the timelines from before a recovery stay. They go with the [instance](spec.md#deletion). Never decide by the age of an object.
+
 ## Registry and journal
 
 Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/`, `safekeeper/` and optional logical backups. Use one authoritative small JSON document per cluster under `control/v1/state.json`. Include the following fields.
