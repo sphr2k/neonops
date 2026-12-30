@@ -91,6 +91,9 @@ func (r *DatabaseReconciler) continueMove(ctx context.Context, db *api.NeonDatab
 	case registry.Failed:
 		if job != nil {
 			_ = r.discard(ctx, db, cl, st, e) // The next attempt or the end of the move does it otherwise.
+			if _, err := r.login(ctx, db); err != nil {
+				return err // The Service has just been opened again.
+			}
 			return blocked("MoveFailed", "the database stays in instance %q: %s; delete Job %q to try again, or restore the spec", e.Instance, m.Message, job.Name)
 		}
 		if err := setMove(ctx, db, store, st.OwnerID, m.State, func(e *registry.Database) { e.Move.State, e.Move.Message = registry.Preparing, "" }); err != nil {
