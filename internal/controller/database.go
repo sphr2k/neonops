@@ -128,7 +128,8 @@ func (r *DatabaseReconciler) release(ctx context.Context, db *api.NeonDatabase, 
 	if !ok || e.Name != db.Name {
 		return nil // Never bound, or already gone.
 	}
-	purge := db.Spec.DeletionPolicy == api.DeletionDelete || e.State == registry.Deleting
+	// What never became ready holds nothing to retain, but would keep its names and its source forever.
+	purge := db.Spec.DeletionPolicy == api.DeletionDelete || e.State != registry.Created
 	if !purge {
 		_, stopped := servingPod(ctx, r.Client, db.Namespace, e.Instance)
 		if stopped == nil { // Otherwise the instance closes the database as soon as it can.
