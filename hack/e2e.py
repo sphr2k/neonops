@@ -4,7 +4,7 @@ users, branch, point in time, dump, deletion, move, major upgrade, total loss.
 
 RustFS runs outside Kubernetes and is all that survives the loss. The pageserver
 volume is a 1 GiB filesystem, smaller than the database."""
-import base64, json, os, subprocess, sys, tempfile, threading, time
+import base64, json, os, subprocess, sys, tempfile, threading, time, traceback
 from datetime import datetime
 
 NAME, S3, NET = "neonops-e2e", "neonops-e2e-s3", "kind"
