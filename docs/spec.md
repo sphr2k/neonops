@@ -8,16 +8,17 @@ Provide bottomless PostgreSQL. S3 is the primary store. The pageserver volume is
 
 Support one administrator, one Kubernetes cluster, one S3 provider and PostgreSQL 16. Pin one tested set of image digests.
 
-### Durability profiles
+### Durability
 
-| | Homelab, implemented | Production, later |
-| --- | --- | --- |
-| Safekeepers | 1 | 3 on separate nodes, a commit needs 2 |
-| Pageserver volume lost | Replaced automatically, no commit lost | Same |
-| Safekeeper volume lost | Commits not yet in S3 are lost, usually about a minute, more under load. Requires a recovery request. | No commit lost, the member is refilled from its peers |
-| Everything local lost | Same loss, recovery from S3 | Same loss, recovery from S3 |
+A cluster has one pageserver, one safekeeper and one broker.
 
-Three safekeepers are how Neon is meant to run. One is a deliberate good-enough choice for a small cluster.
+| Lost | Effect |
+| --- | --- |
+| Pageserver volume | Replaced automatically, no commit lost |
+| Safekeeper volume | Commits not yet in S3 are lost, usually about a minute, more under load. Requires a recovery request. |
+| Everything local | Same loss, recovery from S3 |
+
+Three safekeepers are how Neon is meant to run. One is a deliberate good-enough choice for a small cluster. More safekeepers, multiple pageservers and automatic failover are [not planned](adr/0001-storage.md#alternatives-and-consequences).
 
 ## User outcome
 
@@ -324,4 +325,4 @@ Verify that a controller restart during an offline Job cannot start a second vol
 2. Prove recovery after total local loss. Steps 1 and 2 are the release gates in [acceptance](acceptance.md).
 3. Ship scheduled logical backups to a location outside the cluster prefix. They are the only way back after losing the registry. Part of the first release.
 4. Ship storage authentication, branches, point-in-time recovery, logical restore and explicit data deletion.
-5. Exclude HA, sharding, automatic failover, arbitrary hooks and scale-to-zero from the first release.
+5. Exclude sharding, arbitrary hooks and scale-to-zero from the first release. HA and automatic failover are not planned.
