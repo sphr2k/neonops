@@ -362,7 +362,7 @@ try:
 
     def intact():
         wait("users", lambda: users_ready("shop")); assert sql("shop", "show server_version_num").startswith("19") and markers_of("shop") == ["shop-1", "shop-2"] and sql("shop", "select count(*) from till.sales") == "200000", markers_of("shop")
-        as_user("shop", "buyer", "select count(*) from marker"); refused("permission denied", as_user, "shop", "buyer", "delete from marker"); refused("permission denied for database", login, "shop", None, None, host="inventory", name="inventory")
+        as_user("shop", "buyer", "select count(*) from marker"); refused("permission denied", as_user, "shop", "buyer", "delete from marker"); refused("permission denied for database" if instance("shop") == shared else "authentication failed", login, "shop", None, None, host="inventory", name="inventory")
         clerk = lambda q: sh(*psql_cmd("shop", "clerk", "clerk-1"), "-c", q)
         assert clerk("show statement_timeout") == "7s" and int(clerk("select nextval('till.sales_id_seq')")) > int(drawn); clerk("insert into ticks default values"); refused("permission denied", clerk, "select * from marker"); clerk("create table till.new(); drop table till.new")
     intact(); assert pods == {d: pod_uid(d) for d in pods}; copies = lambda d: sql(d, "select string_agg(datallowconn::text, ' ') from pg_database where datname like 'shop.%'")
@@ -408,12 +408,12 @@ try:
         log(f"GATE 3, round {epoch}: abrupt total loss during writes")
         w = subprocess.Popen(psql_cmd("inventory"), env=ENV, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         before, acked, start = {int(i) for i in sql("inventory", "select id from ticks").split()}, [], time.time()
-        lost_in_move = epoch == 1
-        while time.time() - start < seconds:
-            if lost_in_move and time.time() - start > seconds - 20: apply(shop(memory="384Mi")); lost_in_move = False
+        asked = False
+        while (late := time.time() - start - seconds) < 0 or epoch == 1 and not moving("shop", "Copying")[0]:  # The first loss hits a move.
+            if late > 0 and not asked: apply(shop(memory="384Mi")); asked = True
+            assert late < 120, "the move did not start"
             w.stdin.write("insert into ticks default values returning id;\nselect pg_current_wal_flush_lsn();\n"); w.stdin.flush()
             i = int(w.stdout.readline()); acked.append((i, lsn(w.stdout.readline().strip()), time.time())); time.sleep(0.05)
-        if epoch == 1: wait("move", lambda: moving("shop", "Copying"), 60)
         recovery = status("neondatabase", "inventory")["recovery"]; claimed, promised = lsn(recovery["recoverableLSN"]), datetime.fromisoformat(recovery["recoverableTime"]).timestamp()
         killed = time.time(); sh("docker", "kill", f"{NAME}-control-plane"); w.kill(); sh("kind", "delete", "cluster", "--name", NAME); log("  cluster destroyed")
 
