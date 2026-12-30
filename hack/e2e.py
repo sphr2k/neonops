@@ -390,7 +390,7 @@ try:
     assert not any(map(objects, gone)) and objects(kept[0]) and sql("inventory", check) == want; log("  ok, no archived WAL of any of its timelines is left")
     log("PASSED")
 except BaseException as e:
-    log("FAILED", type(e).__name__, e); diagnose()
+    log("FAILED", type(e).__name__, e, "in lines", *(f.lineno for f in traceback.extract_tb(e.__traceback__))); diagnose()
     if "--keep" not in sys.argv: cleanup()
     sys.exit(1)
 cleanup()
