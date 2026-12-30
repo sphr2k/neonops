@@ -49,10 +49,19 @@ type ClaimError struct {
 
 func (e *ClaimError) Error() string { return fmt.Sprintf("claim %q %s", e.Name, e.Problem) }
 
+// stayOnLostNode turns off eviction from a node that lost its connection. A replacement waits
+// for the old Pod to be gone, so eviction would only restart it once the node is back. The taint
+// node.kubernetes.io/out-of-service is not tolerated: it retires a node that never comes back.
+var stayOnLostNode = []corev1.Toleration{
+	{Key: corev1.TaintNodeNotReady, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
+	{Key: corev1.TaintNodeUnreachable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
+}
+
 // EnsureRunning converges a singleton Pod. A changed Pod is deleted and recreated only
 // after the old one is gone. It never force-deletes. input is hashed together with the spec
 // and must contain everything outside the spec that requires a restart.
 func EnsureRunning(ctx context.Context, c client.Client, owner client.Object, pod *corev1.Pod, input string) (State, *corev1.Pod, error) {
+	pod.Spec.Tolerations = append(pod.Spec.Tolerations, stayOnLostNode...)
 	spec, err := json.Marshal(pod.Spec)
 	if err != nil {
 		return "", nil, err
