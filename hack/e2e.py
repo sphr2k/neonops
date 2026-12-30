@@ -336,6 +336,12 @@ try:
             for o in (("neoncluster", "home"), ("neondatabase", "inventory"), ("neondatabase", "orders")): wait(f"{o} after {p}", lambda: ready(*o))
         assert sql("inventory", check) == want and sql("orders", "select v from marker order by v").split() == markers; log("  ordinary restarts after recovery ok")
         wait("remote durability", lambda: lsn(get("neondatabase", "orders")["status"]["recovery"]["recoverableLSN"]) >= at, 300)
+
+    log("Delete a recovered database")
+    reg = json.loads(s3("http://127.0.0.1:19000/databases/home/control/v1/state.json"))["databases"]
+    gone, kept = ([f"home/safekeeper/{reg[d]['tenantID']}/{t}/" for t in (*reg[d]["ancestors"], reg[d]["timelineID"])] for d in ("past", "inventory")); assert len(gone) == 3 and objects(gone[0])
+    k("patch", "neondatabase", "past", "--type=merge", "-p", '{"spec":{"deletionPolicy":"Delete"}}'); k("delete", "neondatabase", "past", "--timeout=180s")
+    assert not any(map(objects, gone)) and objects(kept[0]) and sql("inventory", check) == want; log("  ok, no archived WAL of any of its timelines is left")
     log("PASSED")
 except BaseException as e:
     log("FAILED", type(e).__name__, e); diagnose()
