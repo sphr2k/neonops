@@ -94,6 +94,10 @@ func (r *InstanceReconciler) reconcile(ctx context.Context, ni *api.NeonInstance
 		if err := r.stop(ctx, ni); err != nil {
 			return false, err
 		}
+		// Nothing is open without a compute, and the next one closes the databases before it serves.
+		if err := unclosed(st, ni.Name, func(id string, _ registry.Database) error { return markClosed(ctx, store, st.OwnerID, id) }); err != nil {
+			return false, err
+		}
 		if known {
 			if err := r.purge(ctx, ni.Name, cl, store, st); err != nil {
 				return false, err
@@ -175,12 +179,7 @@ func (r *InstanceReconciler) run(ctx context.Context, ni *api.NeonInstance, cl *
 
 // closeReleased closes the databases whose NeonDatabase was deleted while the compute could not be reached.
 func (r *InstanceReconciler) closeReleased(ctx context.Context, name string, pod *corev1.Pod, store *registry.Store, st *registry.State) error {
-	all, _ := st.Residents(name)
-	for _, id := range all {
-		e := st.Databases[id]
-		if !e.Unclosed {
-			continue
-		}
+	return unclosed(st, name, func(id string, e registry.Database) error {
 		pg, err := connectAdmin(ctx, r.Client, pod, "postgres")
 		if err == nil {
 			err = pg.closeDatabase(ctx, e)
@@ -189,11 +188,25 @@ func (r *InstanceReconciler) closeReleased(ctx context.Context, name string, pod
 		if err != nil {
 			return progressing("ClosingDatabase", "databaseID %q: %v", id, err)
 		}
-		if err := updateDatabase(ctx, store, st.OwnerID, id, func(e *registry.Database) { e.Unclosed = false }); err != nil {
-			return err
+		return markClosed(ctx, store, st.OwnerID, id)
+	})
+}
+
+// unclosed calls do for the databases in an instance that may still be open without a NeonDatabase.
+func unclosed(st *registry.State, instance string, do func(string, registry.Database) error) error {
+	all, _ := st.Residents(instance)
+	for _, id := range all {
+		if e := st.Databases[id]; e.Unclosed {
+			if err := do(id, e); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func markClosed(ctx context.Context, store *registry.Store, ownerID, id string) error {
+	return updateDatabase(ctx, store, ownerID, id, func(e *registry.Database) { e.Unclosed = false })
 }
 
 // register records an instance of the administrator and who owns the object.
