@@ -148,8 +148,11 @@ spec:
                 - Delete
                 type: string
               postgresVersion:
+                description: PostgresVersion is the major version. Use 19 for new
+                  databases.
                 enum:
-                - 16
+                - 18
+                - 19
                 type: integer
               source:
                 description: Source starts a new databaseID as a branch, a past state

@@ -86,7 +86,7 @@ func (r *DatabaseReconciler) importJob(ctx context.Context, db *api.NeonDatabase
 		return corev1.EnvVar{Name: env, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: db.Spec.AuthSecretRef}, Key: key}}}
 	}
-	restore := corev1.Container{Name: "restore", Image: r.Config.Images.Compute, VolumeMounts: workMount(),
+	restore := corev1.Container{Name: "restore", Image: r.Config.Images.Compute[db.Spec.PostgresVersion], VolumeMounts: workMount(),
 		Command: []string{"/usr/local/bin/pg_restore", "--no-owner", "--no-acl", "--exit-on-error", "--single-transaction", "--dbname=" + db.Spec.DatabaseID, "/work/dump"},
 		Env:     []corev1.EnvVar{{Name: "PGHOST", Value: host}, {Name: "PGPORT", Value: portString(neon.ComputePort)}, auth("PGUSER", "username"), auth("PGPASSWORD", "password")}}
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: db.Namespace, Annotations: map[string]string{annotationTarget: host}}}

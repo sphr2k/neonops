@@ -22,7 +22,7 @@ The operator image is `ghcr.io/sphr2k/neonops`, for amd64 and arm64. Set its ver
 
 Bottomless PostgreSQL: object storage is the primary store, local disks are a cache. A database can outgrow the pageserver volume. PostgreSQL with S3 backups, such as CloudNativePG, still needs the full data directory on local disk.
 
-NeonOps serves one administrator on one cluster with one S3 provider and one PostgreSQL major version.
+NeonOps serves one administrator on one cluster with one S3 provider and PostgreSQL 18 or 19. It runs the images of [Peat](https://github.com/Zabaca/peat), a maintained fork of Neon. An installation with PostgreSQL 16 [moves through a dump](docs/recovery.md#moving-from-postgresql-16).
 
 ## What survives a cluster rebuild?
 

@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -25,10 +28,11 @@ import (
 	"github.com/sphr2k/neonops/internal/upcall"
 )
 
-// The one tested component set.
+// The one tested component set, a release of Peat, the maintained fork of Neon.
 const (
-	storageImage = "ghcr.io/neondatabase/neon@sha256:7a4f124917bb929964b2d696d710f19584f80bb9bd51b2af4a6e2425434c761f"
-	computeImage = "ghcr.io/neondatabase/compute-node-v16@sha256:b3e151661bd2ee11eb2843c8926001966cb23969227e9673c5f42fc3fbe14249"
+	storageImage = "ghcr.io/zabaca/peat/storage:release-2026-12-26@sha256:a50cbb1b73b7c8af39a9e5baa173512b45810054334d856da1f733d6bd8d3832"
+	compute18    = "ghcr.io/zabaca/peat/compute-pg18:release-2026-12-26@sha256:cc3123fb3e29cc8543bed18cf8deb5a5fa84fd62fb4f836dafad52ae04f86d02"
+	compute19    = "ghcr.io/zabaca/peat/compute-pg19:release-2026-12-26@sha256:9c30fbe450b32109d3f6acf238702c5967feb6eefc820211455879d633844cbd"
 )
 
 // Release builds set both.
@@ -56,8 +60,17 @@ func main() {
 
 func run() error {
 	cfg := controller.Config{NewObjects: func(c registry.S3Config) registry.Objects { return registry.NewS3(c) }}
-	flag.StringVar(&cfg.Images.Storage, "storage-image", storageImage, "Neon storage image")
-	flag.StringVar(&cfg.Images.Compute, "compute-image", computeImage, "Neon PostgreSQL 16 compute image")
+	cfg.Images.Compute = map[int]string{18: compute18, 19: compute19}
+	flag.StringVar(&cfg.Images.Storage, "storage-image", storageImage, "storage image")
+	flag.Func("compute-image", "replace the compute image of a PostgreSQL major, as `19=IMAGE`", func(s string) error {
+		major, image, _ := strings.Cut(s, "=")
+		v, err := strconv.Atoi(major)
+		if err != nil || cfg.Images.Compute[v] == "" || image == "" {
+			return errors.New("want a supported PostgreSQL major and its image")
+		}
+		cfg.Images.Compute[v] = image
+		return nil
+	})
 	flag.StringVar(&cfg.Images.Operator, "operator-image", os.Getenv("OPERATOR_IMAGE"), "this image, used to upload and download dumps")
 	flag.StringVar(&cfg.UpcallURL, "upcall-url", "http://neonops-upcall.neonops-system.svc:8082", "URL at which pageservers reach this operator")
 	flag.Parse()

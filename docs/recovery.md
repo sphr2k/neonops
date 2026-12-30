@@ -75,3 +75,15 @@ SQL preparation and logical backups use network access. Only offline volume work
 ### Limits
 
 Loss of the registry and all independent backups is outside automated recovery. Object storage replication alone does not protect against accidental deletion or corruption. Protect registry history and keep independent backups. Do not apply age-based deletion rules to live Neon layers.
+
+## Moving from PostgreSQL 16
+
+Releases up to v0.6 ran PostgreSQL 16 on Neon build 8464. The storage image of Peat has no PostgreSQL 16, so its pageserver can read the prefix of such a cluster but cannot rebuild pages from WAL. The data moves through a dump into a new cluster with its own prefix:
+
+1. With the old release, schedule a [`backup`](spec.md#branches-point-in-time-recovery-and-dumps) outside the cluster prefix if there is none. Stop writes and wait for a dump that is newer.
+2. Update NeonOps. The old NeonCluster reports `UnsupportedPostgresVersion` and its databases keep running untouched.
+3. Create a second NeonCluster with a new name, `clusterID` and prefix. In it create a NeonDatabase with a new name, `postgresVersion` 18 or 19 and `source` set to the old `databaseID` and the `dumps` location. The PostgreSQL database gets the name of the new `databaseID`, which may be the old one because the registry is a new one.
+4. Check the data and point the applications to the new connection Secret.
+5. Delete the old NeonDatabase with `deletionPolicy: Retain` and the old NeonCluster, then their claims and the old prefix by hand. `Delete` would wait forever, because it needs a working cluster.
+
+Until step 5 the way back is the old release of NeonOps, which continues the old cluster as it was.

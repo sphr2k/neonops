@@ -20,11 +20,11 @@ import (
 
 func TestNewDatabase(t *testing.T) {
 	st := &registry.State{Databases: map[string]registry.Database{
-		"main":     {TenantID: "tm", TimelineID: "lm", Owner: "app", PostgresVersion: 16, State: registry.Created},
-		"copy":     {TenantID: "tm", TimelineID: "lc", PostgresVersion: 16, State: registry.Created, PostgresName: "main"},
-		"gone":     {TenantID: "tg", PostgresVersion: 16, State: registry.Deleting},
-		"import":   {TenantID: "ti", PostgresVersion: 16, State: registry.Created, Importing: true},
-		"reserved": {TenantID: "tr", PostgresVersion: 16, State: registry.Reserved},
+		"main":     {TenantID: "tm", TimelineID: "lm", Owner: "app", PostgresVersion: 19, State: registry.Created},
+		"copy":     {TenantID: "tm", TimelineID: "lc", PostgresVersion: 19, State: registry.Created, PostgresName: "main"},
+		"gone":     {TenantID: "tg", PostgresVersion: 19, State: registry.Deleting},
+		"import":   {TenantID: "ti", PostgresVersion: 19, State: registry.Created, Importing: true},
+		"reserved": {TenantID: "tr", PostgresVersion: 19, State: registry.Reserved},
 	}}
 	at := metav1.NewTime(time.Date(2026, 12, 23, 11, 0, 0, 0, time.FixedZone("", 3600)))
 	for _, tc := range []struct {
@@ -41,7 +41,7 @@ func TestNewDatabase(t *testing.T) {
 		{"importing", &api.Source{DatabaseID: "import"}, "SourceNotReady"},
 		{"reserved", &api.Source{DatabaseID: "reserved"}, "SourceNotReady"},
 	} {
-		e, err := newDatabase(&api.NeonDatabase{Spec: api.NeonDatabaseSpec{PostgresVersion: 16, Source: tc.source}}, st, "new", "l")
+		e, err := newDatabase(&api.NeonDatabase{Spec: api.NeonDatabaseSpec{PostgresVersion: 19, Source: tc.source}}, st, "new", "l")
 		got := fmt.Sprintf("%s/%s %s %v", e.TenantID, e.TimelineID, e.PostgresName, e.Importing)
 		if tc.source != nil && tc.source.DatabaseID == "main" && e.Owner != "app" {
 			t.Error("the branch lost the owner of its source")
@@ -62,7 +62,7 @@ func TestBindOwner(t *testing.T) {
 	ctx := context.Background()
 	store := &registry.Store{Objects: registrytest.New(), ClusterID: "c"}
 	st := registry.NewState("c", "me", "r")
-	st.Databases["old"] = registry.Database{Name: "old", PostgresVersion: 16, State: registry.Created}
+	st.Databases["old"] = registry.Database{Name: "old", PostgresVersion: 19, State: registry.Created}
 	if err := store.Create(ctx, st); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestBindOwner(t *testing.T) {
 		id, source, owner string
 		ok                bool
 	}{{"new", "", "app", true}, {"new", "", "other", false}, {"old", "", "app", true}, {"old", "", "other", false}, {"copy", "old", "other", false}, {"copy", "old", "app", true}} {
-		db := &api.NeonDatabase{ObjectMeta: metav1.ObjectMeta{Name: tc.id}, Spec: api.NeonDatabaseSpec{DatabaseID: tc.id, PostgresVersion: 16}}
+		db := &api.NeonDatabase{ObjectMeta: metav1.ObjectMeta{Name: tc.id}, Spec: api.NeonDatabaseSpec{DatabaseID: tc.id, PostgresVersion: 19}}
 		if tc.source != "" {
 			db.Spec.Source = &api.Source{DatabaseID: tc.source}
 		}

@@ -6,7 +6,7 @@ Status: proposed. The examples describe the intended API. The API group is provi
 
 Provide bottomless PostgreSQL. S3 is the primary store. The pageserver volume is a cache and may be smaller than the database; the pageserver evicts layers and fetches them again on demand. Local volumes hold the only copy of WAL that has not reached S3 yet.
 
-Support one administrator, one Kubernetes cluster, one S3 provider and PostgreSQL 16. Pin one tested set of image digests.
+Support one administrator, one Kubernetes cluster, one S3 provider and the PostgreSQL majors 18 and 19. Use 19 for new databases. Pin one tested set of image digests: one storage image and a compute image per major, all from one release of [Peat](https://github.com/Zabaca/peat), the maintained fork of Neon.
 
 ### Durability
 
@@ -53,11 +53,11 @@ metadata:
 spec:
   clusterRef: home
   databaseID: inventory
-  postgresVersion: 16
+  postgresVersion: 19
   authSecretRef: inventory-auth
 ```
 
-Sizes illustrate the interface. The pageserver size sets the cache, not the database limit. It must hold uncompacted layers and compaction output at the same time, otherwise the pageserver fills its disk and hangs. The operator therefore derives the layer size from the volume and makes Neon stall writes before the stack of uncompacted layers outgrows it. The minimum is 1Gi. Plan more for several databases with heavy writes. Reject any PostgreSQL major other than 16 before allocating remote resources.
+Sizes illustrate the interface. The pageserver size sets the cache, not the database limit. It must hold uncompacted layers and compaction output at the same time, otherwise the pageserver fills its disk and hangs. The operator therefore derives the layer size from the volume and makes Neon stall writes before the stack of uncompacted layers outgrows it. The minimum is 1Gi. Plan more for several databases with heavy writes. Reject any other PostgreSQL major before allocating remote resources.
 
 ## API contract
 
@@ -101,7 +101,7 @@ metadata:
 spec:
   clusterRef: home
   databaseID: inventory-restore
-  postgresVersion: 16
+  postgresVersion: 19
   authSecretRef: inventory-auth
   deletionPolicy: Delete
   source:
@@ -118,6 +118,7 @@ spec:
 - A source may be a database whose NeonDatabase was deleted, because its data is retained.
 - A branch keeps the PostgreSQL database name of its source. Applications read `dbname` from the connection Secret.
 - A branch needs the owner username of its source, because the tables belong to that role. The password may differ.
+- A dump may come from an older PostgreSQL major. Every extension it uses must be in the compute image of the new one. Those of Peat contain few: `amcheck`, `pageinspect`, `pg_buffercache`, `pg_prewarm`, `pg_trgm`, `pg_visibility`, and `vector` only for 19.
 - A dump is imported in a single transaction, without owners and grants, as the application user. The Service stays closed until the import has succeeded. A failed import leaves an empty database and reports `ImportFailed`. Delete the Job `<name>-import` to try again.
 
 ### Users
@@ -205,6 +206,7 @@ The flag records an administrator's assertion. It cannot stop an old process. Re
 - Report progress and problems as described in [Status](#status).
 - Deletion withdraws endpoints and stops owned compute before cleanup. Block cluster deletion while dependent databases are active. Retain remote data, registry entries and claims unless `deletionPolicy: Delete` was set. Reuse requires explicit recovery or adoption. No implicit purge, including on GitOps prune. Namespace deletion can still destroy PVCs.
 - On compatible image updates pin a tested component set, serialize changes and check readiness before routing traffic. Block unknown on-disk compatibility and major upgrades. No automatic downgrade.
+- If a cluster holds data of a major that this version cannot run, the cluster and all its databases report `UnsupportedPostgresVersion`. Nothing running is replaced and scheduled dumps continue, but nothing is repaired either. See [moving from PostgreSQL 16](recovery.md#moving-from-postgresql-16).
 
 ## Status
 

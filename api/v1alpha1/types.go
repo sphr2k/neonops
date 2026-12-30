@@ -209,7 +209,8 @@ type NeonDatabaseSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`
 	// +kubebuilder:validation:XValidation:rule="!(self in ['postgres','template0','template1'])",message="reserved database name"
 	DatabaseID string `json:"databaseID"`
-	// +kubebuilder:validation:Enum=16
+	// PostgresVersion is the major version. Use 19 for new databases.
+	// +kubebuilder:validation:Enum=18;19
 	PostgresVersion int `json:"postgresVersion"`
 	// AuthSecretRef names a Secret with username and password of the owner. The username cannot change.
 	// +kubebuilder:validation:MinLength=1
