@@ -99,7 +99,7 @@ type Bootstrap struct {
 }
 
 // InstanceMemory is what one PostgreSQL Pod gets.
-// +kubebuilder:validation:XValidation:rule="quantity(string(self.request)).compareTo(quantity(string(self.limit))) <= 0",message="request must not exceed limit"
+// +kubebuilder:validation:XValidation:rule="!has(self.request) || !has(self.limit) || quantity(string(self.request)).compareTo(quantity(string(self.limit))) <= 0",message="request must not exceed limit"
 type InstanceMemory struct {
 	// +kubebuilder:default="128Mi"
 	Request resource.Quantity `json:"request,omitempty"`
