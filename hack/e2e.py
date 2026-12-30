@@ -354,7 +354,7 @@ try:
     log("Upgrade PostgreSQL 18 to 19, with a failed import first")
     sql("shop", "create table other(i int); create function fine() returns bool language sql as 'select count(*) = 0 from other'; create table broken(i int check (fine())); insert into broken values(1)")
     client = Client("shop"); s = time.time(); apply(shop()); reason("neondatabase", "shop", "MoveFailed"); log(f"  failed after {time.time() - s:.0f}s:", status("neondatabase", "shop")["message"])
-    assert instance("shop") == old and condition("neondatabase", "shop", "Available") == "True"; login("shop", "clerk", "clerk-1"); job = get("job", "shop-move")["metadata"]["uid"]
+    wait("the old database", lambda: condition("neondatabase", "shop", "Available") == "True", 30); assert instance("shop") == old; login("shop", "clerk", "clerk-1"); job = get("job", "shop-move")["metadata"]["uid"]
     time.sleep(45); assert job == get("job", "shop-move")["metadata"]["uid"] and ready("neondatabase", "shop")[1] == "MoveFailed"; log(f"  no commits for {client.stop():.0f}s, then no further attempt")
     sql("shop", "drop table broken"); drawn = sql("shop", "select last_value from till.sales_id_seq"); earlier = sql("shop", "select to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"); time.sleep(2); sql("shop", "insert into marker values('shop-2')")
     client = Client("shop"); s = time.time(); k("delete", "job", "shop-move"); wait("upgrade", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop") == shared, status("neondatabase", "shop")), 600); time.sleep(3)

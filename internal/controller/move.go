@@ -196,7 +196,7 @@ func (r *DatabaseReconciler) copyDatabase(ctx context.Context, db *api.NeonDatab
 		if err := set(func(e *registry.Database) { e.Move.State, e.Move.Message = registry.Failed, message }); err != nil {
 			return err
 		}
-		return progressing("MoveFailed", "%s; the database opens again in instance %q", message, e.Instance)
+		return progressing("OpeningDatabase", "%s; the database opens again in instance %q", message, e.Instance)
 	}
 	if _, err := r.ensureService(ctx, db, m.To, false); err != nil {
 		return err
