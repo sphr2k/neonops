@@ -84,8 +84,8 @@ def as_user(db, user, q):
     return sh(*psql_cmd(db, user, c["password"]), "-c", q)
 
 
-def refused(why, f, *a):
-    try: f(*a)
+def refused(why, f, *a, **kw):
+    try: f(*a, **kw)
     except RuntimeError as e: assert why in str(e), e
     else: raise AssertionError(f"{a} was accepted")
 
