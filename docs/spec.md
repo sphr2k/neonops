@@ -87,7 +87,7 @@ Both fields can be exchanged on a running cluster. That restarts the storage Pod
 | --- | --- |
 | NeonCluster | One storage pair shared by its databases. Immutable clusterID, endpoint, bucket, region and normalized prefix. Each volume supports an optional storageClassName. Retain PVCs by default. A lost pageserver volume is replaced automatically. |
 | NeonInstance | One PostgreSQL Pod with one unsharded tenant and one current timeline. It holds one or more databases. NeonOps creates it, or the administrator does. Immutable clusterRef and major version. See [Instances](#instances). |
-| NeonDatabase | One application database named after databaseID, with its owner, Service and connection Secret, in one instance. Immutable clusterRef, databaseID, major version and placement. Reusing the data of a deleted resource requires `adoptExisting: true`. An optional `backup` block schedules logical dumps. Optional `users` add [read-only and read-write logins](#users). An optional `source` starts it as a [branch, a past state or a restored dump](#branches-point-in-time-recovery-and-dumps). |
+| NeonDatabase | One application database named after databaseID, with its owner, Service and connection Secret, in one instance. Immutable clusterRef and databaseID. Another major version or placement [moves it](#moving-a-database). Reusing the data of a deleted resource requires `adoptExisting: true`. An optional `backup` block schedules logical dumps. Optional `users` add [read-only and read-write logins](#users). An optional `source` starts it as a [branch, a past state or a restored dump](#branches-point-in-time-recovery-and-dumps). |
 
 ### Instances
 
@@ -143,6 +143,23 @@ spec:
 - An owner can create these extensions: `pg_prewarm`, `pg_trgm` and, only with 19, `vector`. The images of Peat contain no others that are trusted.
 - Memory, CPU and connections are shared. A database that needs a guarantee gets `memory`.
 
+### Moving a database
+
+A database moves to another instance if its spec asks for one: after raising `postgresVersion`, which is the major upgrade, after changing `instanceRef`, and after adding or removing `memory`. Nothing else has to be done. The Service, the connection Secrets, the owner, the users and their passwords stay the same, and the neighbours in both instances keep running.
+
+1. While the database serves, NeonOps places it, waits for the new instance and refuses what cannot work: a downgrade (`DowngradeUnsupported`), a role or database name that the new instance already has (`NameConflict`), an extension that an owner cannot create there (`ExtensionUnavailable`), a role with more than 58 characters (`NameTooLong`).
+2. It closes the Service and the database to all logins and ends all sessions. No commit is acknowledged after that.
+3. The Job `<name>-move` copies the database with `pg_dump` and `pg_restore` of the new version directly between the instances. It uses no backup location, but space on the node for the compressed dump.
+4. When the copy has reached object storage, the registry switches and the database opens in the new instance.
+
+Applications have to reconnect. The interruption is the time of the copy plus one to two minutes until it is in object storage.
+
+**The copy contains** all objects with their owners and privileges, default privileges, row-level security, sequence positions, large objects and the statistics of the planner. It also contains all roles of the database, including those of migrations, with passwords, memberships and settings, and the settings of the database. It does not contain the locale of the database, because all databases use the one of their instance.
+
+**If the copy fails,** the old database opens again and the condition `Ready` is False with the reason `MoveFailed`. `Available` stays True. NeonOps does not try again by itself. Read the logs of the Job, fix the cause and delete the Job to try again, or restore the spec to give up. Restoring the spec also cancels a move that is running.
+
+**The old copy** stays in the old instance, closed to all logins. It is not in the way if the database moves back later. A [`time`](#branches-point-in-time-recovery-and-dumps) before the move is taken from it, with the `postgresVersion` it had then. It is deleted together with the database under `deletionPolicy: Delete`. An `Auto` instance that holds nothing but old copies stops and keeps its data.
+
 ### Branches, point-in-time recovery and dumps
 
 `source` says what a new database starts with. It takes effect once, when the databaseID is created, and is immutable. The original database is never changed. Check the new database, then point the application to it.
@@ -172,7 +189,7 @@ spec:
 
 - A source may be a database whose NeonDatabase was deleted, because its data is retained.
 - A branch contains only this database. NeonOps drops its neighbours and their roles from the branch before the Service opens.
-- A `time` before the database was created is refused with `HistoryUnavailable`.
+- A `time` before the database was created is refused with `HistoryUnavailable`. While a [move](#moving-a-database) had it closed, its last state before the move counts.
 - A branch keeps the PostgreSQL database name of its source. Applications read `dbname` from the connection Secret.
 - A branch needs the owner username of its source, because the tables belong to that role. The password may differ.
 - A dump may come from an older PostgreSQL major. Every extension it uses must be one that [the owner can create](#isolation).
@@ -214,7 +231,7 @@ The username of the owner cannot change, because the tables would stay with the 
 
 `deletionPolicy: Retain` is the default. It closes the database to all logins and keeps its data. A new NeonDatabase with `adoptExisting: true` opens it again. While it is closed, its names in the instance are free for others.
 
-`Delete` drops the database and its roles. This cannot be undone. The neighbours keep running. The last database of an `Auto` instance takes the instance along, which removes everything from the pageserver, the safekeeper and object storage. In an instance with other data, the history still contains the database for up to 7 days.
+`Delete` drops the database, its roles and the closed copies that [moves](#moving-a-database) left behind. This cannot be undone. The neighbours keep running. The last database of an `Auto` instance takes the instance along, which removes everything from the pageserver, the safekeeper and object storage. In an instance with other data, the history still contains the database for up to 7 days.
 
 An `Auto` instance stops after its last NeonDatabase. If it still holds retained data, the data stays, and the instance comes back under its name when the data is adopted. The policy may be changed at any time before the deletion. Deletion waits while a branch still depends on the data. Dumps are never deleted by NeonOps. Expire them with a lifecycle rule of the bucket.
 
@@ -266,7 +283,7 @@ The flag records an administrator's assertion. It cannot stop an old process. Re
 - A missing cluster, Secret or pending claim yields a specific waiting condition and requeue. A fresh database on an existing cluster may proceed only after cluster ownership is established.
 - Report progress and problems as described in [Status](#status).
 - Deletion withdraws endpoints and stops owned compute before cleanup. Block cluster deletion while dependent databases are active. Retain remote data, registry entries and claims unless `deletionPolicy: Delete` was set. Reuse requires explicit recovery or adoption. No implicit purge, including on GitOps prune. Namespace deletion can still destroy PVCs.
-- On compatible image updates pin a tested component set, serialize changes and check readiness before routing traffic. Block unknown on-disk compatibility and major upgrades. No automatic downgrade.
+- On compatible image updates pin a tested component set, serialize changes and check readiness before routing traffic. Block unknown on-disk compatibility. A major upgrade happens only through a [move](#moving-a-database). No downgrade.
 - If a cluster holds data of a major that this version cannot run, the cluster and all its databases report `UnsupportedPostgresVersion`. Nothing running is replaced and scheduled dumps continue, but nothing is repaired either. The same holds for a registry that another version of NeonOps wrote, reported as `UnsupportedRegistry`. See [moving from an older registry](recovery.md#moving-from-an-older-registry).
 
 ## Status

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,7 +18,9 @@ func randomName(n int) string { return strings.ToLower(rand.Text())[:n] }
 // identities are allocated once before a registry update, which may run several times.
 type identities struct{ tenantID, timelineID, name, suffix string }
 
-func newIdentities() identities { return identities{randomID(), randomID(), randomName(5), randomName(4)} }
+func newIdentities() identities {
+	return identities{randomID(), randomID(), randomName(5), randomName(4)}
+}
 
 func isBranch(db *api.NeonDatabase) bool { return db.Spec.Source != nil && db.Spec.Source.Dumps == nil }
 
@@ -84,7 +87,7 @@ func newDatabase(db *api.NeonDatabase, st *registry.State, ids identities, owner
 	}
 	s := db.Spec.Source
 	src, ok := st.Databases[s.DatabaseID]
-	from := st.Instances[src.Instance]
+	from := registry.Copy{Instance: src.Instance, Suffix: src.Suffix, Since: src.Since}
 	switch {
 	case !ok:
 		return e, waiting("SourceMissing", "source %q does not exist in this cluster", s.DatabaseID)
@@ -92,29 +95,48 @@ func newDatabase(db *api.NeonDatabase, st *registry.State, ids identities, owner
 		return e, blocked("SourceDeleting", "source %q is being deleted, choose another one", s.DatabaseID)
 	case src.State != registry.Created:
 		return e, waiting("SourceNotReady", "source %q is still being created", s.DatabaseID)
-	case from.PostgresVersion != db.Spec.PostgresVersion:
-		return e, blocked("VersionMismatch", "source %q holds PostgreSQL %d data", s.DatabaseID, from.PostgresVersion)
+	case src.Move != nil || src.Since == "":
+		return e, waiting("SourceNotReady", "source %q is being moved to another instance", s.DatabaseID)
 	}
-	source := &registry.Source{Instance: src.Instance}
+	source := &registry.Source{}
 	if s.Time != nil {
-		since, err := time.Parse(time.RFC3339, src.Since)
-		if err != nil {
+		if from, source.Time, err = before(src, s.Time.Time); err != nil {
 			return e, err
 		}
-		if s.Time.Time.Before(since) {
-			return e, blocked("HistoryUnavailable", "database %q exists only since %s, create the NeonDatabase again with a later time", s.DatabaseID, src.Since)
-		}
-		source.Time = s.Time.UTC().Format(time.RFC3339)
+	}
+	source.Instance = from.Instance
+	if v := st.Instances[from.Instance].PostgresVersion; v != db.Spec.PostgresVersion {
+		return e, blocked("VersionMismatch", "source %q holds PostgreSQL %d data, create the NeonDatabase again with this version", s.DatabaseID, v)
 	}
 	if e.Instance, err = place(db, st, ids); err != nil {
 		return e, err
 	}
 	i := st.Instances[e.Instance]
-	i.TenantID, i.Source = from.TenantID, source
+	i.TenantID, i.Source = st.Instances[from.Instance].TenantID, source
 	st.Instances[e.Instance] = i
 	// A retained source is closed, and so is its branch at first.
-	e.PostgresName, e.Owner, e.Since, e.Suffix = src.PostgresName, src.Owner, src.Since, src.Suffix
+	e.PostgresName, e.Owner, e.Since, e.Suffix = src.PostgresName, src.Owner, from.Since, from.Suffix
 	return e, nil
+}
+
+// before returns which copy of a database has the state at a time, and the time to ask its instance for. While a
+// move had the database closed, its last state counts.
+func before(src registry.Database, at time.Time) (registry.Copy, string, error) {
+	copies := append(slices.Clone(src.Old), registry.Copy{Instance: src.Instance, Suffix: src.Suffix, Since: src.Since})
+	for _, c := range slices.Backward(copies) {
+		since, err := time.Parse(time.RFC3339, c.Since)
+		if err != nil {
+			return c, "", err
+		}
+		if at.Before(since) {
+			continue
+		}
+		if until, err := time.Parse(time.RFC3339, c.Until); err == nil && at.After(until) {
+			at = until
+		}
+		return c, at.UTC().Format(time.RFC3339Nano), nil
+	}
+	return registry.Copy{}, "", blocked("HistoryUnavailable", "the database exists only since %s, create the NeonDatabase again with a later time", copies[0].Since)
 }
 
 // bind reserves names, identities and a place for a new databaseID or returns the recorded ones.
@@ -142,9 +164,6 @@ func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, sto
 		if e.Owner != username {
 			return blocked("OwnerMismatch", "the tables belong to another username than the one in Secret %q, which cannot change; restore the original username there", db.Spec.AuthSecretRef)
 		}
-		if i := s.Instances[e.Instance]; !fits(db, e.Instance, i) {
-			return blocked("InstanceMismatch", "the data is in instance %q with PostgreSQL %d, and a database cannot move; restore postgresVersion, memory and instanceRef", e.Instance, i.PostgresVersion)
-		}
 		if err := nameTaken(s, id, e.Instance, e.PostgresName, e.Owner); err != nil {
 			return err
 		}
@@ -169,9 +188,12 @@ func nameTaken(s *registry.State, id, instance, name, owner string) error {
 	return nil
 }
 
-// desiredMemory returns what an Auto instance gets, or nil if this database does not decide about it.
-func desiredMemory(db *api.NeonDatabase, cl *api.NeonCluster, i registry.Instance) *api.InstanceMemory {
+// desiredMemory returns what an Auto instance gets, or nil if this database does not decide about it, also
+// because it moves out.
+func desiredMemory(db *api.NeonDatabase, cl *api.NeonCluster, name string, i registry.Instance) *api.InstanceMemory {
 	switch {
+	case !fits(db, name, i):
+		return nil
 	case i.DatabaseID == db.Spec.DatabaseID && db.Spec.Memory != nil:
 		return &api.InstanceMemory{Request: *db.Spec.Memory, Limit: *db.Spec.Memory}
 	case i.Shared || i.DatabaseID == db.Spec.DatabaseID:

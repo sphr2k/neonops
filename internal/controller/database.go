@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -128,56 +129,56 @@ func (r *DatabaseReconciler) release(ctx context.Context, db *api.NeonDatabase, 
 		return nil // Never bound, or already gone.
 	}
 	purge := db.Spec.DeletionPolicy == api.DeletionDelete || e.State == registry.Deleting
-	if purge {
-		var err error
-		if st, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error { return markDatabaseDeleting(s, id) }); err != nil {
-			return err
-		}
-		ni, err := r.ensureInstance(ctx, db, cl, e.Instance, st.Instances[e.Instance])
-		if err != nil {
-			return err
-		}
-		if st.Instances[e.Instance].State == registry.Deleting {
-			return progressing("DeletingData", "instance %q is being deleted: %s", ni.Name, ni.Status.Message)
-		}
-	}
-	pod, err := servingPod(ctx, r.Client, db.Namespace, e.Instance)
-	if err != nil && purge {
-		return err
-	}
-	if err == nil { // Otherwise the database is closed before the instance serves again.
-		pg, err := connectAdmin(ctx, r.Client, pod, "postgres")
-		if err != nil {
-			return progressing("ClosingDatabase", "%v", err)
-		}
-		defer pg.close()
-		if purge {
-			err = pg.dropDatabase(ctx, e)
-		} else {
-			err = pg.closeDatabase(ctx, e)
-		}
-		if err != nil {
-			return progressing("ClosingDatabase", "%v", err)
-		}
-	}
-	_, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error {
-		if purge {
-			delete(s.Databases, id)
-			return nil
+	if !purge {
+		if _, err := servingPod(ctx, r.Client, db.Namespace, e.Instance); err == nil { // Otherwise it is closed before the instance serves again.
+			if err := r.withServer(ctx, db.Namespace, e.Instance, func(pg *server) error { return pg.closeDatabase(ctx, current(e)) }); err != nil {
+				return err
+			}
 		}
 		// Unbinding the name makes a later reuse an explicit decision.
-		e := s.Databases[id]
-		e.Name = ""
-		s.Databases[id] = e
+		return updateDatabase(ctx, store, st.OwnerID, id, func(e *registry.Database) { e.Name = "" })
+	}
+	st, err := store.Update(ctx, st.OwnerID, func(s *registry.State) error { return markDatabaseDeleting(s, id) })
+	if err != nil {
+		return err
+	}
+	var pending error
+	for _, name := range st.Databases[id].Instances() {
+		err := r.drop(ctx, db, cl, st, name)
+		if err == nil {
+			_, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error { s.Vacate(id, name); return nil })
+		}
+		if err != nil {
+			pending = err
+		}
+	}
+	return pending
+}
+
+// drop removes the database and all copies of it from an instance, or waits until the whole instance is gone.
+func (r *DatabaseReconciler) drop(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, st *registry.State, name string) error {
+	i := st.Instances[name]
+	ni, err := r.ensureInstance(ctx, db, cl, name, i)
+	if err != nil {
+		return err
+	}
+	if i.State == registry.Deleting {
+		return progressing("DeletingData", "instance %q is being deleted: %s", name, ni.Status.Message)
+	}
+	return r.withServer(ctx, db.Namespace, name, func(pg *server) error {
+		for _, d := range locate(st.Databases[db.Spec.DatabaseID], name) {
+			if err := pg.dropDatabase(ctx, d); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
-	return err
 }
 
 // ensureInstance returns the NeonInstance. It creates one that NeonOps owns under its recorded name, also after a recovery.
 func (r *DatabaseReconciler) ensureInstance(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, name string, i registry.Instance) (*api.NeonInstance, error) {
 	ni := &api.NeonInstance{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: db.Namespace}}
-	memory := desiredMemory(db, cl, i)
+	memory := desiredMemory(db, cl, name, i)
 	err := r.Get(ctx, client.ObjectKeyFromObject(ni), ni)
 	switch {
 	case apierrors.IsNotFound(err) && i.Manual:
@@ -225,8 +226,37 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 		return err
 	}
 	e := st.Databases[db.Spec.DatabaseID]
+	var refused error
+	if e.State == registry.Created && (e.Move != nil || !fits(db, e.Instance, st.Instances[e.Instance])) {
+		ids := newIdentities()
+		planned, err := store.Update(ctx, st.OwnerID, func(s *registry.State) error { return planMove(db, s, ids) })
+		if state := (*stateError)(nil); errors.As(err, &state) {
+			refused = err
+		} else if err != nil {
+			return err
+		} else {
+			st, e = planned, planned.Databases[db.Spec.DatabaseID]
+		}
+	}
 	i := st.Instances[e.Instance]
 	db.Status.Instance, db.Status.PostgresVersion, db.Status.TenantID, db.Status.TimelineID = e.Instance, i.PostgresVersion, i.TenantID, i.TimelineID
+	if e.Move != nil && e.Move.State == registry.Copying {
+		return r.copyDatabase(ctx, db, store, st)
+	}
+	// Whatever happens to a move, the database serves where it is.
+	if err := r.serve(ctx, db, cl, store, st, username, password); err != nil || refused != nil {
+		return cmp.Or(err, refused)
+	}
+	if e.Move != nil {
+		return r.continueMove(ctx, db, cl, store, st)
+	}
+	return nil
+}
+
+// serve opens the database in the instance that it belongs to.
+func (r *DatabaseReconciler) serve(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, store *registry.Store, st *registry.State, username, password string) error {
+	e := st.Databases[db.Spec.DatabaseID]
+	i := st.Instances[e.Instance]
 	// Check conflicts on the published names before starting anything. The Service stays closed until the database is verified.
 	serving, err := r.ensureService(ctx, db, e.Instance, false)
 	if err != nil {
@@ -276,7 +306,7 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 	if err := r.ensureUsers(ctx, db, at, username, password, serving); err != nil {
 		return err
 	}
-	if e.State == registry.Reserved {
+	if e.State == registry.Reserved || e.Since == "" {
 		// From here on the database may only be reopened, never created.
 		if err := updateDatabase(ctx, store, st.OwnerID, db.Spec.DatabaseID, func(e *registry.Database) {
 			e.State = registry.Created
@@ -334,7 +364,7 @@ func (r *DatabaseReconciler) ensureDatabase(ctx context.Context, db *api.NeonDat
 		return "", progressing("OpeningDatabase", "%v", err)
 	}
 	defer pg.close()
-	found, err := pg.openDatabase(ctx, e)
+	found, err := pg.openDatabase(ctx, current(e))
 	switch {
 	case err != nil || found:
 	case e.State == registry.Created:

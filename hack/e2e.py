@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Release gate on disposable kind clusters: create, access, ordinary restart, shared instances,
-users, branch, point in time, dump, deletion, total loss.
+users, branch, point in time, dump, deletion, move, major upgrade, total loss.
 
 RustFS runs outside Kubernetes and is all that survives the loss. The pageserver
 volume is a 1 GiB filesystem, smaller than the database."""
-import base64, json, os, subprocess, sys, tempfile, time
+import base64, json, os, subprocess, sys, tempfile, threading, time
 from datetime import datetime
 
 NAME, S3, NET = "neonops-e2e", "neonops-e2e-s3", "kind"
@@ -63,7 +63,7 @@ READER, WRITER = ({"name": n, "access": a, "passwordSecretRef": n} for n, a in (
 def password(db): return PASSWORDS.get(db, "s3cret-" + db)
 
 
-def owner(db): return "app" if db in ("inventory", *BRANCHES) else db
+def owner(db): return "app" if db in ("inventory", *BRANCHES) else "shop" if db == "before" else db
 def instance(db): return status("neondatabase", db)["instance"]
 def compute(db): return instance(db) + "-compute"
 def pod_uid(db): return get("pod", compute(db))["metadata"]["uid"]
@@ -71,7 +71,7 @@ def pod_uid(db): return get("pod", compute(db))["metadata"]["uid"]
 
 def psql_cmd(db, user=None, pw=None, host=None, name=None):
     return ["kubectl", "-n", "apps", "exec", "-i", compute(host or db), "--", "env", "PGPASSWORD=" + (pw or password(db)), "psql", "-h", host or db, "-U", user or owner(db),
-            "-d", name or ("inventory" if db in BRANCHES else db), "-qAtX", "-v", "ON_ERROR_STOP=1"]
+            "-d", name or ("inventory" if db in BRANCHES else "shop" if db == "before" else db), "-qAtX", "-v", "ON_ERROR_STOP=1"]
 
 
 def sql(db, q): return sh(*psql_cmd(db), "-c", q)
@@ -98,6 +98,26 @@ def neighbours_apart(a, b):
     assert instance(a) == instance(b), (instance(a), instance(b))
     for x, y in ((a, b), (b, a)):
         assert login(x, None, None) == "1"; refused("permission denied for database", login, x, None, None, host=y, name=y)
+
+
+class Client(threading.Thread):
+    """Writes to a database through its Service, like an application that reconnects."""
+    def __init__(self, db): super().__init__(daemon=True); self.db, self.acked, self.times, self.on = db, [], [], True; self.start()
+    def run(self):
+        cmd = ["kubectl", "-n", "apps", "exec", compute("inventory"), "--", "env", "PGPASSWORD=" + password(self.db), "PGCONNECT_TIMEOUT=2", "psql", "-h", self.db, "-U", owner(self.db), "-d", self.db, "-qAtX", "-v", "ON_ERROR_STOP=1", "-c", "insert into ticks default values returning id"]
+        while self.on:
+            r = subprocess.run(cmd, env=ENV, text=True, capture_output=True)
+            if r.returncode == 0: self.acked.append(int(r.stdout)); self.times.append(time.time())
+            time.sleep(0.2)
+    def stop(self):
+        """Returns the longest time without a commit. Every acknowledged one must be there."""
+        self.on = False; self.join(); have = {int(i) for i in sql(self.db, "select id from ticks").split()}
+        assert set(self.acked) <= have, f"lost {sorted(set(self.acked) - have)}"
+        return max(b - a for a, b in zip(self.times, self.times[1:]))
+
+
+def registry(): return json.loads(s3("http://127.0.0.1:19000/databases/home/control/v1/state.json"))
+def moving(db, state): return (lambda m: (m.get("state") == state, m))(registry()["databases"][db].get("move") or {})
 
 
 def users_ready(db, want="True"):
@@ -127,7 +147,7 @@ def adopted(name, limit="600Mi"):
     return {"apiVersion": "neonops.sphr2k.io/v1alpha1", "kind": "NeonInstance", "metadata": {"name": name}, "spec": {"clusterRef": "home", "postgresVersion": 19, "provisioning": "Manual", "memory": {"request": "128Mi", "limit": limit}}}
 
 
-SECRETS = lambda: [secret("s3", accessKeyID="e2e", secretAccessKey="e2e-password"), *(secret(f"{d}-auth", username=owner(d), password=password(d)) for d in ("inventory", "orders", "restored", "notes", "own", "brief", *BRANCHES)), secret("reader", password="reader-2"), secret("writer", password="writer-1")]
+SECRETS = lambda: [secret("s3", accessKeyID="e2e", secretAccessKey="e2e-password"), *(secret(f"{d}-auth", username=owner(d), password=password(d)) for d in ("inventory", "orders", "restored", "notes", "own", "brief", "shop", "before", *BRANCHES)), secret("reader", password="reader-2"), secret("writer", password="writer-1"), secret("buyer", password="buyer-1")]
 CREATE = {"mode": "Create", "requestID": "initial-01"}
 
 
@@ -319,6 +339,44 @@ try:
     apply(database("restored", authSecretRef="restored-auth", source={"databaseID": "orders", "time": "2020-01-01T00:00:00Z", "dumps": location("backups/")}, deletionPolicy="Delete")); reason("neondatabase", "restored", "ImportFailed")
     k("delete", "neondatabase", "restored", "--timeout=180s"); assert markers_of("notes") == ["notes-1"]; log("  ok, and its data was deleted again")
 
+    log("Refuse a move before anything stops")
+    shop = lambda version=19, user="buyer", **spec: database("shop", postgresVersion=version, users=[{"name": user, "access": "ReadOnly", "passwordSecretRef": "buyer"}], **spec)
+    apply(shop(18, "reader")); wait("shop", lambda: ready("neondatabase", "shop")); wait("users", lambda: users_ready("shop")); old = instance("shop"); assert old == instance("orders")
+    sql("shop", "create extension pg_trgm; create role clerk login password 'clerk-1'; grant connect on database shop to clerk; create schema till; grant usage, create on schema till to clerk; alter role clerk set statement_timeout = '7s'")
+    sql("shop", "create table till.sales(id serial, v text); insert into till.sales(v) select g::text from generate_series(1, 200000) g; alter table till.sales owner to clerk; create table ticks(id bigserial primary key); grant insert on ticks to clerk; grant usage on sequence ticks_id_seq to clerk; create table marker(v text); insert into marker values('shop-1')")
+    pods = {d: pod_uid(d) for d in ("orders", "inventory")}; psql = lambda q: k("exec", compute("shop"), "--", "psql", "-h", "127.0.0.1", "-p", "55433", "-U", "cloud_admin", "-d", "shop", "-c", q)
+    def refuses(why, spec):
+        apply(spec); reason("neondatabase", "shop", why); assert condition("neondatabase", "shop", "Available") == "True" and sql("shop", "select v from marker") == "shop-1" and instance("shop") == old; log(" ", status("neondatabase", "shop")["message"])
+    refuses("NameConflict", shop(19, "reader")); refuses("InstanceMissing", shop(18, instanceRef="nowhere")); psql("create extension amcheck"); refuses("ExtensionUnavailable", shop()); psql("drop extension amcheck")
+    apply(database("inventory", postgresVersion=18, users=[READER, WRITER])); reason("neondatabase", "inventory", "DowngradeUnsupported"); assert sql("inventory", "select 1") == "1"
+    apply(shop(18), database("inventory", users=[READER, WRITER])); wait("shop", lambda: ready("neondatabase", "shop")); wait("inventory", lambda: ready("neondatabase", "inventory"))
+
+    log("Upgrade PostgreSQL 18 to 19, with a failed import first")
+    sql("shop", "create table other(i int); create function fine() returns bool language sql as 'select count(*) = 0 from other'; create table broken(i int check (fine())); insert into broken values(1)")
+    client = Client("shop"); s = time.time(); apply(shop()); reason("neondatabase", "shop", "MoveFailed"); log(f"  failed after {time.time() - s:.0f}s:", status("neondatabase", "shop")["message"])
+    assert instance("shop") == old and condition("neondatabase", "shop", "Available") == "True"; login("shop", "clerk", "clerk-1"); job = get("job", "shop-move")["metadata"]["uid"]
+    time.sleep(45); assert job == get("job", "shop-move")["metadata"]["uid"] and ready("neondatabase", "shop")[1] == "MoveFailed"; log(f"  no commits for {client.stop():.0f}s, then no further attempt")
+    sql("shop", "drop table broken"); before = sql("shop", "select last_value from till.sales_id_seq"); then = sql("shop", "select to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"); time.sleep(2); sql("shop", "insert into marker values('shop-2')")
+    client = Client("shop"); s = time.time(); k("delete", "job", "shop-move"); wait("upgrade", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop") == shared, status("neondatabase", "shop")), 600); time.sleep(3)
+    log(f"  upgraded in {time.time() - s:.0f}s, no commits for {client.stop():.0f}s, {len(client.acked)} acknowledged and none lost")
+
+    def intact():
+        wait("users", lambda: users_ready("shop")); assert sql("shop", "show server_version_num").startswith("19") and markers_of("shop") == ["shop-1", "shop-2"] and sql("shop", "select count(*) from till.sales") == "200000", markers_of("shop")
+        as_user("shop", "buyer", "select count(*) from marker"); refused("permission denied", as_user, "shop", "buyer", "delete from marker"); refused("permission denied for database", login, "shop", None, None, host="inventory", name="inventory")
+        clerk = lambda q: sh(*psql_cmd("shop", "clerk", "clerk-1"), "-c", q)
+        assert clerk("show statement_timeout") == "7s" and int(clerk("select nextval('till.sales_id_seq')")) > int(before); clerk("insert into ticks default values"); refused("permission denied", clerk, "select * from marker"); clerk("create table till.new(); drop table till.new")
+    intact(); assert pods == {d: pod_uid(d) for d in pods}; copies = lambda d: sql(d, "select string_agg(datallowconn::text, ' ') from pg_database where datname like 'shop.%'")
+    assert copies("orders") == "false" and sql("orders", "select count(*) from pg_roles where rolname in ('shop', 'clerk', 'buyer')") == "0"; log("  ok, neighbours kept running and the old copy is closed")
+    apply(database("before", source={"databaseID": "shop", "time": then}, deletionPolicy="Delete")); reason("neondatabase", "before", "VersionMismatch"); k("delete", "neondatabase", "before", "--timeout=60s")
+    apply(database("before", postgresVersion=18, source={"databaseID": "shop", "time": then}, deletionPolicy="Delete")); wait("before", lambda: ready("neondatabase", "before"))
+    assert markers_of("before") == ["shop-1"] and sql("before", "select count(*) from pg_database where not datistemplate") == "2"; k("delete", "neondatabase", "before", "--timeout=180s"); log("  a point in time before the upgrade comes from the old instance")
+
+    log("Move to an own instance while the operator dies, and back to the closed copy")
+    client = Client("shop"); apply(shop(memory="384Mi")); wait("copy", lambda: moving("shop", "Copying")); sh("kubectl", "-n", "neonops-system", "delete", "pod", "--all", "--wait=false")
+    wait("own instance", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop").startswith("shop-pg19-"), status("neondatabase", "shop")), 600); time.sleep(3); log(f"  no commits for {client.stop():.0f}s"); intact(); alone = instance("shop"); assert limits("shop") == ("384Mi", "128MB", "-1")
+    client = Client("shop"); apply(shop()); wait("back", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop") == shared, status("neondatabase", "shop")), 600); time.sleep(3); log(f"  back, no commits for {client.stop():.0f}s"); intact()
+    k("wait", f"neoninstance/{alone}", "--for=delete", "--timeout=120s"); assert copies("inventory") == "false" and pods == {d: pod_uid(d) for d in pods}; neighbours_apart("inventory", "shop"); log("  ok, the old copy did not collide")
+
     log("Load more data than the pageserver volume holds")
     for i in range(16): sql("inventory", f"{'create table big as' if i == 0 else 'insert into big'} select g + {i}*200000 as id, (select string_agg(md5(random()::text||g||n), '') from generate_series(1,18) n) as p from generate_series(1,200000) g")
     check = "select count(*), sum(hashtext(p)::bigint), pg_size_pretty(pg_table_size('big')) from big"
@@ -344,15 +402,18 @@ try:
 
     sql("inventory", "create table ticks(id bigserial primary key)")
     placed = {d: (instance(d), status("neondatabase", d)["tenantID"]) for d in (*ids, "notes", "own", "past")}
-    dbs, markers = [adopted(shared), notes, own, database("inventory", users=[READER, WRITER]), database("orders", adoptExisting=True), past], ["orders-1", "orders-2"]
+    dbs, markers = [adopted(shared), notes, own, database("inventory", users=[READER, WRITER]), database("orders", adoptExisting=True), past, shop(memory="384Mi")], ["orders-1", "orders-2"]
     # The second round recovers a database that was itself recovered.
     for epoch, seconds in ((1, 150), (2, 75)):
         log(f"GATE 3, round {epoch}: abrupt total loss during writes")
         w = subprocess.Popen(psql_cmd("inventory"), env=ENV, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         before, acked, start = {int(i) for i in sql("inventory", "select id from ticks").split()}, [], time.time()
+        lost_in_move = epoch == 1
         while time.time() - start < seconds:
+            if lost_in_move and time.time() - start > seconds - 20: apply(shop(memory="384Mi")); lost_in_move = False
             w.stdin.write("insert into ticks default values returning id;\nselect pg_current_wal_flush_lsn();\n"); w.stdin.flush()
             i = int(w.stdout.readline()); acked.append((i, lsn(w.stdout.readline().strip()), time.time())); time.sleep(0.05)
+        if epoch == 1: wait("move", lambda: moving("shop", "Copying"), 60)
         recovery = status("neondatabase", "inventory")["recovery"]; claimed, promised = lsn(recovery["recoverableLSN"]), datetime.fromisoformat(recovery["recoverableTime"]).timestamp()
         killed = time.time(); sh("docker", "kill", f"{NAME}-control-plane"); w.kill(); sh("kind", "delete", "cluster", "--name", NAME); log("  cluster destroyed")
 
@@ -361,6 +422,7 @@ try:
         recover = cluster({"mode": "Recover", "requestID": f"rebuild-{epoch}", "expectedEpoch": epoch, "previousOwnerFenced": True}); s = time.time(); apply(recover)
         for d in placed: wait(d, lambda: ready("neondatabase", d), 300)
         log(f"  recovered in {time.time() - s:.0f}s")
+        wait("shop", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop") == alone, status("neondatabase", "shop")), 600); intact(); log(f"  the database that was {'being ' if epoch == 1 else ''}moved is complete after {time.time() - s:.0f}s")
         assert placed == {d: (instance(d), status("neondatabase", d)["tenantID"]) for d in placed} and limits("inventory")[0] == "600Mi"
         neighbours_apart("inventory", "notes"); assert (markers_of("notes"), markers_of("own")) == (["notes-1"], ["own-1"]); log("  every database is in its instance")
         assert sql("inventory", "select v from marker limit 1") == "inventory-1" and sql("orders", "select v from marker order by v").split() == markers
@@ -384,10 +446,13 @@ try:
         wait("remote durability", lambda: lsn(get("neondatabase", "orders")["status"]["recovery"]["recoverableLSN"]) >= at, 300)
 
     log("Delete a recovered database")
-    reg = json.loads(s3("http://127.0.0.1:19000/databases/home/control/v1/state.json"))["instances"]
+    reg = registry()["instances"]
     gone, kept = ([f"home/safekeeper/{reg[i]['tenantID']}/{t}/" for t in (*reg[i]["ancestors"], reg[i]["timelineID"])] for i in (instance("past"), shared)); assert len(gone) == 3 and objects(gone[0])
     k("patch", "neondatabase", "past", "--type=merge", "-p", '{"spec":{"deletionPolicy":"Delete"}}'); k("delete", "neondatabase", "past", "--timeout=180s")
     assert not any(map(objects, gone)) and objects(kept[0]) and sql("inventory", check) == want; log("  ok, no archived WAL of any of its timelines is left")
+    k("patch", "neondatabase", "shop", "--type=merge", "-p", '{"spec":{"deletionPolicy":"Delete"}}'); k("delete", "neondatabase", "shop", "--timeout=300s")
+    assert "shop" not in registry()["databases"] and alone not in registry()["instances"] and copies("orders") == copies("inventory") == "" and sql("orders", "select v from marker order by v").split() == markers and sql("inventory", check) == want
+    log("  ok, a moved database takes its old copies along and nothing else")
     log("PASSED")
 except BaseException as e:
     log("FAILED", type(e).__name__, e); diagnose()

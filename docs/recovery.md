@@ -21,6 +21,8 @@ Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/
 | owner | Per database, the username all tables belong to. Another one is refused. |
 | since | Per database, when it first opened. A past state before that is refused, because the history of the instance does not contain it. |
 | suffix | Per database, what its name and those of its roles end with while it is closed |
+| old | Per database, the closed copies of earlier moves: instance, suffix and the time they served |
+| move | Per database, the target instance and how far the move got. Recorded before the database closes. |
 | claims | PVC UID per storage component in the current epoch |
 | tenantGenerations | Last reserved generation per tenant, including pending attachments |
 | activeOperation | Request ID, input digest, owner, phase, exact target identities and step receipts |
@@ -78,6 +80,19 @@ SQL preparation and logical backups use network access. Only offline volume work
 ### Limits
 
 Loss of the registry and all independent backups is outside automated recovery. Object storage replication alone does not protect against accidental deletion or corruption. Protect registry history and keep independent backups. Do not apply age-based deletion rules to live Neon layers.
+
+## A move interrupted
+
+The registry says what a [move](spec.md#moving-a-database) does next. The database serves in its old instance until the registry switches, and in the new one afterwards.
+
+| Interrupted | Afterwards |
+| --- | --- |
+| Before the database closes | It serves. The checks run again. |
+| While it closes or the Job runs, operator restart | The operator resumes at the same step. The Job goes on without it. |
+| While the Job runs, an instance is replaced or the Job fails | The old database opens, the move is `MoveFailed` and waits for a person. |
+| After the copy, before it is in object storage | The operator goes on waiting, then switches. |
+| Whole cluster lost before the switch | The old database opens after the recovery. The move starts again from the beginning. |
+| After the switch | The new instance has everything, because the switch waited for object storage. |
 
 ## Moving from an older registry
 

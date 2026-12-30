@@ -89,6 +89,43 @@ type Database struct {
 	Since string `json:"since,omitempty"`
 	// Suffix is appended to the names of the database and its roles while it is closed.
 	Suffix string `json:"suffix"`
+	// Old are closed copies in the instances that the database moved out of, oldest first.
+	Old []Copy `json:"old,omitempty"`
+	// Move is set until the database serves in another instance.
+	Move *Move `json:"move,omitempty"`
+}
+
+// Copy is what a move leaves behind. The history of its instance contains the database from Since to Until.
+type Copy struct {
+	Instance string `json:"instance"`
+	Suffix   string `json:"suffix"`
+	Since    string `json:"since"`
+	Until    string `json:"until"`
+}
+
+// MoveState is how far a move got.
+type MoveState string
+
+const (
+	// Preparing: the database serves in the old instance, and nothing was stopped yet.
+	Preparing MoveState = "Preparing"
+	// Copying: the database is closed.
+	Copying MoveState = "Copying"
+	// Failed: the database serves in the old instance again, until somebody asks for another attempt.
+	Failed MoveState = "Failed"
+	// Canceled: the spec asks for something else now.
+	Canceled MoveState = "Canceled"
+)
+
+// Move takes a database to another instance.
+type Move struct {
+	To      string    `json:"to"`
+	State   MoveState `json:"state"`
+	Message string    `json:"message,omitempty"`
+	// Until is when the database was closed. From then on the new instance may hold parts of a copy.
+	Until string `json:"until,omitempty"`
+	// LSN is the end of the WAL of the new instance after the copy.
+	LSN string `json:"lsn,omitempty"`
 }
 
 // Timelines returns every timeline that belongs to the instance alone, newest first.
@@ -112,20 +149,59 @@ func (s *State) Dependents(instance string) []string {
 	return out
 }
 
-// Residents returns the databases with data in an instance, and which of them have a NeonDatabase.
+// Residents returns the databases with data in an instance, and which of them need it running. A closed copy
+// needs that only to be deleted.
 func (s *State) Residents(instance string) (all, bound []string) {
 	for id, d := range s.Databases {
-		if d.Instance != instance {
+		here := d.Instance == instance || d.Move != nil && d.Move.To == instance
+		if !here && !slices.ContainsFunc(d.Old, func(c Copy) bool { return c.Instance == instance }) {
 			continue
 		}
 		all = append(all, id)
-		if d.Name != "" {
+		if d.Name != "" && (here || d.State == Deleting) {
 			bound = append(bound, id)
 		}
 	}
 	slices.Sort(all)
 	slices.Sort(bound)
 	return all, bound
+}
+
+// Vacate records that nothing of a database is left in an instance. With the last one the database is gone.
+func (s *State) Vacate(id, instance string) {
+	d, ok := s.Databases[id]
+	if !ok {
+		return
+	}
+	d.Old = slices.DeleteFunc(d.Old, func(c Copy) bool { return c.Instance == instance })
+	if d.Move != nil && d.Move.To == instance {
+		d.Move = nil
+	}
+	if d.Instance == instance {
+		d.Instance = ""
+	}
+	s.Databases[id] = d
+	if len(d.Instances()) == 0 {
+		delete(s.Databases, id)
+	}
+}
+
+// Instances returns every instance that may hold data of the database, the current one first.
+func (d Database) Instances() []string {
+	var out []string
+	add := func(name string) {
+		if name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	add(d.Instance)
+	if d.Move != nil {
+		add(d.Move.To)
+	}
+	for _, c := range d.Old {
+		add(c.Instance)
+	}
+	return out
 }
 
 // Operation is a takeover in progress.

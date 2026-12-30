@@ -37,7 +37,7 @@ func advance(pending, end *target, confirmed *neon.LSN) (next, reached *target) 
 }
 
 func (r *DatabaseReconciler) observeArchiving(ctx context.Context, db *api.NeonDatabase, end *target) {
-	confirmed := r.confirmed(ctx, db)
+	confirmed := r.confirmed(ctx, db, db.Status.TenantID, db.Status.TimelineID)
 	next, reached := advance(r.archiving[client.ObjectKeyFromObject(db)], end, confirmed)
 	r.archiving[client.ObjectKeyFromObject(db)] = next
 	if db.Status.Recovery == nil {
@@ -61,7 +61,7 @@ func (r *DatabaseReconciler) observeArchiving(ctx context.Context, db *api.NeonD
 }
 
 // confirmed asks the pageserver how far the WAL is in object storage.
-func (r *DatabaseReconciler) confirmed(ctx context.Context, db *api.NeonDatabase) *neon.LSN {
+func (r *DatabaseReconciler) confirmed(ctx context.Context, db *api.NeonDatabase, tenantID, timelineID string) *neon.LSN {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cl := &api.NeonCluster{}
@@ -72,7 +72,7 @@ func (r *DatabaseReconciler) confirmed(ctx context.Context, db *api.NeonDatabase
 	if err != nil {
 		return nil
 	}
-	tl, err := pageserver(cl, keys).Timeline(ctx, db.Status.TenantID, db.Status.TimelineID)
+	tl, err := pageserver(cl, keys).Timeline(ctx, tenantID, timelineID)
 	if err != nil {
 		return nil
 	}

@@ -153,19 +153,21 @@ spec:
                 type: string
               instanceRef:
                 description: InstanceRef puts the database into this NeonInstance.
+                  Changing it moves the database.
                 minLength: 1
                 type: string
               memory:
                 anyOf:
                 - type: integer
                 - type: string
-                description: Memory gives the database an instance of its own with
-                  this request and limit. Without it, it shares one.
+                description: |-
+                  Memory gives the database an instance of its own with this request and limit. Without it, it shares one.
+                  Adding or removing it moves the database.
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
               postgresVersion:
                 description: PostgresVersion is the major version. Use 19 for new
-                  databases.
+                  databases. A higher one moves the database to another instance.
                 enum:
                 - 18
                 - 19
@@ -285,14 +287,8 @@ spec:
             - message: a database cannot be a branch of itself
               rule: '!has(self.source) || has(self.source.dumps) || self.source.databaseID
                 != self.databaseID'
-            - message: clusterRef, databaseID and postgresVersion are immutable
+            - message: clusterRef and databaseID are immutable
               rule: self.clusterRef == oldSelf.clusterRef && self.databaseID == oldSelf.databaseID
-                && self.postgresVersion == oldSelf.postgresVersion
-            - message: 'a database cannot move to another instance: instanceRef is
-                immutable, and memory can be changed but not added or removed'
-              rule: has(self.memory) == has(oldSelf.memory) && has(self.instanceRef)
-                == has(oldSelf.instanceRef) && (!has(self.instanceRef) || self.instanceRef
-                == oldSelf.instanceRef)
             - message: set either memory or instanceRef
               rule: '!has(self.instanceRef) || !has(self.memory)'
             - message: a branch or a past state gets an instance of its own, remove

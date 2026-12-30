@@ -62,7 +62,7 @@ func (r *InstanceReconciler) purge(ctx context.Context, name string, cl *api.Neo
 	_, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error {
 		all, _ := s.Residents(name)
 		for _, id := range all {
-			delete(s.Databases, id)
+			s.Vacate(id, name)
 		}
 		delete(s.Instances, name)
 		if !shared {
@@ -73,14 +73,18 @@ func (r *InstanceReconciler) purge(ctx context.Context, name string, cl *api.Neo
 	return err
 }
 
-// markDatabaseDeleting decides that a database goes away. The last one takes its instance and with that its history
-// along, unless the instance belongs to the administrator.
+// markDatabaseDeleting decides that a database goes away, with the copies that moves left behind. The last one in an
+// instance takes it and with that its history along, unless the instance belongs to the administrator.
 func markDatabaseDeleting(s *registry.State, id string) error {
 	e := s.Databases[id]
 	e.State = registry.Deleting
 	s.Databases[id] = e
-	if all, _ := s.Residents(e.Instance); len(all) == 1 && !s.Instances[e.Instance].Manual {
-		return markDeleting(s, e.Instance)
+	for _, instance := range e.Instances() {
+		if all, _ := s.Residents(instance); len(all) == 1 && !s.Instances[instance].Manual {
+			if err := markDeleting(s, instance); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

@@ -288,8 +288,7 @@ const (
 
 // +kubebuilder:validation:XValidation:rule="has(self.source) == has(oldSelf.source) && (!has(self.source) || self.source == oldSelf.source)",message="source is immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.source) || has(self.source.dumps) || self.source.databaseID != self.databaseID",message="a database cannot be a branch of itself"
-// +kubebuilder:validation:XValidation:rule="self.clusterRef == oldSelf.clusterRef && self.databaseID == oldSelf.databaseID && self.postgresVersion == oldSelf.postgresVersion",message="clusterRef, databaseID and postgresVersion are immutable"
-// +kubebuilder:validation:XValidation:rule="has(self.memory) == has(oldSelf.memory) && has(self.instanceRef) == has(oldSelf.instanceRef) && (!has(self.instanceRef) || self.instanceRef == oldSelf.instanceRef)",message="a database cannot move to another instance: instanceRef is immutable, and memory can be changed but not added or removed"
+// +kubebuilder:validation:XValidation:rule="self.clusterRef == oldSelf.clusterRef && self.databaseID == oldSelf.databaseID",message="clusterRef and databaseID are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.instanceRef) || !has(self.memory)",message="set either memory or instanceRef"
 // +kubebuilder:validation:XValidation:rule="!has(self.instanceRef) || !has(self.source) || has(self.source.dumps)",message="a branch or a past state gets an instance of its own, remove instanceRef"
 type NeonDatabaseSpec struct {
@@ -299,12 +298,13 @@ type NeonDatabaseSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$`
 	// +kubebuilder:validation:XValidation:rule="!(self in ['postgres','template0','template1'])",message="reserved database name"
 	DatabaseID string `json:"databaseID"`
-	// PostgresVersion is the major version. Use 19 for new databases.
+	// PostgresVersion is the major version. Use 19 for new databases. A higher one moves the database to another instance.
 	// +kubebuilder:validation:Enum=18;19
 	PostgresVersion int `json:"postgresVersion"`
 	// Memory gives the database an instance of its own with this request and limit. Without it, it shares one.
+	// Adding or removing it moves the database.
 	Memory *resource.Quantity `json:"memory,omitempty"`
-	// InstanceRef puts the database into this NeonInstance.
+	// InstanceRef puts the database into this NeonInstance. Changing it moves the database.
 	// +kubebuilder:validation:MinLength=1
 	InstanceRef string `json:"instanceRef,omitempty"`
 	// AuthSecretRef names a Secret with username and password of the owner. The username cannot change and must be unique in the instance.

@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -255,15 +254,16 @@ func (r *InstanceReconciler) tidy(ctx context.Context, ni *api.NeonInstance, pod
 		return err
 	}
 	var databases, owners []string
-	all, bound := st.Residents(ni.Name)
+	all, _ := st.Residents(ni.Name)
 	for _, id := range all {
-		e := st.Databases[id]
-		suffix, ok, err := pg.find(ctx, e)
-		if err != nil {
-			return progressing("VerifyingSQL", "%v", err)
-		}
-		if ok {
-			databases, owners = append(databases, e.PostgresName+suffix), append(owners, e.Owner+suffix)
+		for _, d := range locate(st.Databases[id], ni.Name) {
+			suffix, ok, err := pg.find(ctx, d)
+			if err != nil {
+				return progressing("VerifyingSQL", "%v", err)
+			}
+			if ok {
+				databases, owners = append(databases, d.name+suffix), append(owners, d.owner+suffix)
+			}
 		}
 	}
 	if st.Instances[ni.Name].Source != nil {
@@ -272,8 +272,19 @@ func (r *InstanceReconciler) tidy(ctx context.Context, ni *api.NeonInstance, pod
 		}
 	}
 	for _, id := range all {
-		if !slices.Contains(bound, id) {
-			if err := pg.closeDatabase(ctx, st.Databases[id]); err != nil {
+		e, left := st.Databases[id], []located(nil)
+		switch {
+		case e.Instance != ni.Name:
+			for _, c := range e.Old {
+				if c.Instance == ni.Name {
+					left = append(left, located{e.PostgresName, e.Owner, []string{"." + c.Suffix, ""}})
+				}
+			}
+		case e.Name == "":
+			left = append(left, current(e))
+		}
+		for _, d := range left {
+			if err := pg.closeDatabase(ctx, d); err != nil {
 				return progressing("ClosingDatabase", "databaseID %q: %v", id, err)
 			}
 		}

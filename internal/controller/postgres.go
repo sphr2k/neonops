@@ -147,12 +147,53 @@ func (p *server) rolesOf(ctx context.Context, owners []string) ([]string, error)
 		select rolname::text from mine join pg_roles using (oid) group by 1 order by max(depth) desc, 1`, owners)
 }
 
-// find returns what the names of a database and its roles end with now: its suffix if it is closed, else nothing.
-// The closed name comes first, because another database may have taken the usual one.
-func (p *server) find(ctx context.Context, e registry.Database) (string, bool, error) {
-	found, err := p.list(ctx, "select datname::text from pg_database where datname = any($1)", []string{e.PostgresName, e.PostgresName + "." + e.Suffix})
-	for _, suffix := range []string{"." + e.Suffix, ""} {
-		if slices.Contains(found, e.PostgresName+suffix) {
+// located is a database as one instance knows it.
+type located struct {
+	name, owner string
+	// suffixes are what its name and those of its roles may end with. The first one closes it, "" opens it.
+	suffixes []string
+}
+
+// closed is a copy that nobody uses. Another database may have its usual names.
+func closed(e registry.Database, suffix string) located {
+	return located{e.PostgresName, e.Owner, []string{"." + suffix}}
+}
+
+// current is the database in the instance that it belongs to.
+func current(e registry.Database) located {
+	d := closed(e, e.Suffix)
+	for _, c := range e.Old { // A loss may have taken the opening after the last move back.
+		if c.Instance != e.Instance {
+			d.suffixes = append(d.suffixes, "."+c.Suffix)
+		}
+	}
+	d.suffixes = append(d.suffixes, "")
+	return d
+}
+
+// locate returns the database and all copies of it in an instance.
+func locate(e registry.Database, instance string) []located {
+	var out []located
+	if e.Instance == instance {
+		out = append(out, current(e))
+	}
+	if e.Move != nil && e.Move.To == instance {
+		out = append(out, closed(e, e.Suffix))
+	}
+	for _, c := range e.Old {
+		if c.Instance == instance {
+			out = append(out, closed(e, c.Suffix))
+		}
+	}
+	return out
+}
+
+// find returns what the names of a database and its roles end with now. A closed name comes first, because
+// another database may have taken the usual one.
+func (p *server) find(ctx context.Context, d located) (string, bool, error) {
+	found, err := p.list(ctx, "select datname::text from pg_database")
+	for _, suffix := range d.suffixes {
+		if slices.Contains(found, d.name+suffix) {
 			return suffix, true, err
 		}
 	}
@@ -167,28 +208,34 @@ func (p *server) terminate(ctx context.Context, database string, roles []string)
 
 // closeDatabase refuses all logins and ends all sessions. It renames the database and its roles, which
 // PostgreSQL allows only if no session is left, and which frees the names.
-func (p *server) closeDatabase(ctx context.Context, e registry.Database) error {
-	suffix, ok, err := p.find(ctx, e)
+func (p *server) closeDatabase(ctx context.Context, d located) error {
+	suffix, ok, err := p.find(ctx, d)
 	if err != nil || !ok {
 		return err // There is nothing to close.
 	}
-	name := e.PostgresName + suffix
+	if suffix != "" && suffix != d.suffixes[0] {
+		if _, err := p.openDatabase(ctx, d); err != nil {
+			return err
+		}
+		suffix = ""
+	}
+	name := d.name + suffix
 	if err := p.exec(ctx, fmt.Sprintf("alter database %s allow_connections false", identifier(name))); err != nil || suffix != "" {
 		return err
 	}
-	roles, err := p.rolesOf(ctx, []string{e.Owner})
+	roles, err := p.rolesOf(ctx, []string{d.owner})
 	if err != nil {
 		return err
 	}
 	if err := p.terminate(ctx, name, roles); err != nil {
 		return err
 	}
-	sql := fmt.Sprintf("alter database %s rename to %s", identifier(name), identifier(name+"."+e.Suffix))
+	sql := fmt.Sprintf("alter database %s rename to %s", identifier(name), identifier(name+d.suffixes[0]))
 	for _, r := range roles {
 		if len(r) > maxRole {
 			return fmt.Errorf("role %q has more than %d characters, rename it", r, maxRole)
 		}
-		sql += fmt.Sprintf("; alter role %s rename to %s", identifier(r), identifier(r+"."+e.Suffix))
+		sql += fmt.Sprintf("; alter role %s rename to %s", identifier(r), identifier(r+d.suffixes[0]))
 	}
 	return p.exec(ctx, sql)
 }
@@ -197,17 +244,21 @@ func (p *server) closeDatabase(ctx context.Context, e registry.Database) error {
 const maxRole = 58
 
 // openDatabase takes the closing back. It returns false if there is no such database.
-func (p *server) openDatabase(ctx context.Context, e registry.Database) (bool, error) {
-	suffix, ok, err := p.find(ctx, e)
+func (p *server) openDatabase(ctx context.Context, d located) (bool, error) {
+	suffix, ok, err := p.find(ctx, d)
 	if err != nil || !ok {
 		return false, err
 	}
 	if suffix != "" {
-		roles, err := p.rolesOf(ctx, []string{e.Owner + suffix})
+		// Only an abandoned move can still be connected.
+		if err := p.terminate(ctx, d.name+suffix, nil); err != nil {
+			return false, err
+		}
+		roles, err := p.rolesOf(ctx, []string{d.owner + suffix})
 		if err != nil {
 			return false, err
 		}
-		sql := fmt.Sprintf("alter database %s rename to %s", identifier(e.PostgresName+suffix), identifier(e.PostgresName))
+		sql := fmt.Sprintf("alter database %s rename to %s", identifier(d.name+suffix), identifier(d.name))
 		for _, r := range roles {
 			sql += fmt.Sprintf("; alter role %s rename to %s", identifier(r), identifier(strings.TrimSuffix(r, suffix)))
 		}
@@ -219,11 +270,11 @@ func (p *server) openDatabase(ctx context.Context, e registry.Database) (bool, e
 		}
 	}
 	var open bool
-	if err := p.conn.QueryRow(ctx, "select datallowconn from pg_database where datname = $1", e.PostgresName).Scan(&open); err != nil {
+	if err := p.conn.QueryRow(ctx, "select datallowconn from pg_database where datname = $1", d.name).Scan(&open); err != nil {
 		return false, p.failed(err)
 	}
 	if !open {
-		err = p.exec(ctx, fmt.Sprintf("alter database %s allow_connections true", identifier(e.PostgresName)))
+		err = p.exec(ctx, fmt.Sprintf("alter database %s allow_connections true", identifier(d.name)))
 	}
 	return true, err
 }
@@ -267,10 +318,14 @@ func (p *server) limit(ctx context.Context, name string, connections int32) erro
 
 // dropDatabase removes a database with all its roles and nothing else. Repeating it is safe as long as the
 // database has a NeonDatabase, because then no other one uses its names.
-func (p *server) dropDatabase(ctx context.Context, e registry.Database) error {
+func (p *server) dropDatabase(ctx context.Context, d located) error {
+	owners := make([]string, len(d.suffixes))
+	for i, suffix := range d.suffixes {
+		owners[i] = d.owner + suffix
+	}
 	// A user or a role of a neighbour may have the name of the owner, but it is administered by its own owner.
 	owners, err := p.list(ctx, "select r.rolname::text from pg_roles r join pg_auth_members m on m.roleid = r.oid and m.admin_option where m.member = $1::regrole and r.rolname = any($2)",
-		neon.Admin, []string{e.Owner, e.Owner + "." + e.Suffix})
+		neon.Admin, owners)
 	if err != nil {
 		return err
 	}
@@ -278,12 +333,12 @@ func (p *server) dropDatabase(ctx context.Context, e registry.Database) error {
 	if err != nil {
 		return err
 	}
-	suffix, ok, err := p.find(ctx, e)
+	suffix, ok, err := p.find(ctx, d)
 	if err != nil {
 		return err
 	}
 	if ok {
-		if err := p.exec(ctx, fmt.Sprintf("drop database %s with (force)", identifier(e.PostgresName+suffix))); err != nil {
+		if err := p.exec(ctx, fmt.Sprintf("drop database %s with (force)", identifier(d.name+suffix))); err != nil {
 			return err
 		}
 	}

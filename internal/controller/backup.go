@@ -44,7 +44,7 @@ func (r *DatabaseReconciler) ensureBackup(ctx context.Context, db *api.NeonDatab
 			return err
 		}
 	}
-	image := r.Config.Images.Compute[db.Spec.PostgresVersion]
+	image := r.Config.Images.Compute[db.Status.PostgresVersion]
 	if image == "" {
 		return nil // An existing CronJob keeps its images and goes on dumping.
 	}

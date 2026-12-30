@@ -109,8 +109,6 @@ func TestBind(t *testing.T) {
 		{"new", "new", api.NeonDatabaseSpec{}, ""},
 		{"new", "new", api.NeonDatabaseSpec{}, ""},
 		{"new", "other", api.NeonDatabaseSpec{}, "OwnerMismatch"},
-		{"new", "new", api.NeonDatabaseSpec{Memory: new(resource.MustParse("1Gi"))}, "InstanceMismatch"},
-		{"new", "new", api.NeonDatabaseSpec{PostgresVersion: 18}, "InstanceMismatch"},
 		{"branch", "other", api.NeonDatabaseSpec{Source: &api.Source{DatabaseID: "main"}}, "OwnerMismatch"},
 		{"branch", "app", api.NeonDatabaseSpec{Source: &api.Source{DatabaseID: "main"}}, ""},
 		{"main", "guest", api.NeonDatabaseSpec{InstanceRef: "own"}, "OwnerMismatch"},
