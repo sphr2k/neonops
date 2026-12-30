@@ -353,6 +353,8 @@ Damaged data, memory, users, backups and archiving do not change `Ready`. They t
 
 `recoverableTime` is the promise behind archiving: every commit acknowledged up to then survives the loss of all local volumes. The operator notes the end of the WAL together with the time, and publishes that time once the pageserver confirms the position in object storage. It never derives it from the age of a file.
 
+Neon archives every full 16 MiB segment of WAL and keeps it as long as its timeline exists. The operator deletes the segments that nothing reads any more, at most every five minutes and only for instances in ordinary use, see [archived WAL](recovery.md#archived-wal). It keeps all of them while the instance has a replication slot.
+
 #### Damaged data
 
 The pageserver reports a timeline when it cannot process its WAL or rebuild its pages. The operator reads this from the metric `safekeeper_ps_corruption_detected` and stops or repairs nothing. The log of the pageserver has the details in lines with `CRITICAL`. Restore a state from before the damage into a new `databaseID`, as a [past state or from a dump](#branches-point-in-time-recovery-and-dumps).

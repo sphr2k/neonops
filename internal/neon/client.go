@@ -209,6 +209,10 @@ type WAL struct {
 	CommitLSN LSN `json:"commit_lsn"`
 	// FlushLSN covers every acknowledged commit.
 	FlushLSN LSN `json:"flush_lsn"`
+	// BackupLSN is how far full segments are in object storage.
+	BackupLSN LSN `json:"backup_lsn"`
+	// RemoteConsistentLSN is what the pageserver has confirmed to the safekeeper.
+	RemoteConsistentLSN LSN `json:"remote_consistent_lsn"`
 }
 
 func (c *Safekeeper) Timeline(ctx context.Context, tenant, timeline string) (*WAL, error) {
