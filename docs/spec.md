@@ -56,7 +56,11 @@ spec:
   authSecretRef: inventory-auth
 ```
 
-Sizes illustrate the interface. The pageserver size sets the cache, not the database limit. It must hold uncompacted layers and compaction output at the same time, otherwise the pageserver fills its disk and hangs. The operator therefore derives the layer size from the volume and makes Neon stall writes before the stack of uncompacted layers outgrows it. The minimum is 1Gi. Plan more for several databases with heavy writes. Reject any other PostgreSQL major before allocating remote resources.
+Sizes illustrate the interface. The pageserver size sets the cache, not the database limit. It must hold uncompacted layers and compaction output at the same time, otherwise the pageserver fills its disk and hangs. The operator therefore derives the layer size from the volume and makes Neon stall writes before the stack of uncompacted layers outgrows it. The minimum is 1Gi. Plan more for several databases with heavy writes.
+
+A database that is rewritten as a whole needs a pageserver volume about as large as itself. When writes have touched most of a database, the pageserver may create image layers for all of it in one pass, and none of them can be evicted before the pass ends. No Neon setting limits that pass. If its output does not fit, compaction fails with `No space left on device`. After five failures the pageserver stops compacting for 24 hours and then stops accepting WAL. Restarting the pageserver Pod starts compaction again.
+
+Reject any other PostgreSQL major before allocating remote resources.
 
 ## API contract
 
