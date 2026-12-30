@@ -320,9 +320,13 @@ func updateDatabase(ctx context.Context, store *registry.Store, ownerID, id stri
 
 // instanceNotReady says what the instance is waiting for, if it says so itself.
 func instanceNotReady(ni *api.NeonInstance, err error) error {
+	c := meta.FindStatusCondition(ni.Status.Conditions, api.Ready)
+	if c == nil {
+		return err
+	}
 	switch ni.Status.Phase {
 	case api.PhaseBlocked, api.PhaseFailing, api.PhaseRecoveryRequired, api.PhaseWaiting, api.PhaseProgressing:
-		return stop(ni.Status.Phase, "InstanceNotReady", "instance %q: %s", []any{ni.Name, ni.Status.Message})
+		return stop(ni.Status.Phase, c.Reason, "instance %q: %s", []any{ni.Name, ni.Status.Message})
 	}
 	return err
 }
