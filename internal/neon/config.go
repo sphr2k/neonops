@@ -29,6 +29,9 @@ func remoteStorage(s registry.S3Config, component string) string {
 	return fmt.Sprintf("{endpoint=%q,bucket_name=%q,bucket_region=%q,prefix_in_bucket=%q}", s.Endpoint, s.Bucket, s.Region, s.Prefix+component)
 }
 
+// PageserverConfig evicts every second. Downloads from fast object storage can fill a small
+// volume within five seconds, and compaction does not survive a full disk: five failures
+// switch it off for a day, then the pageserver stops accepting WAL.
 func PageserverConfig(s registry.S3Config, brokerHost, upcallURL, token string) map[string]string {
 	return map[string]string{
 		"identity.toml": "id=1\n",
@@ -42,7 +45,7 @@ http_auth_type='NeonJWT'
 pg_auth_type='NeonJWT'
 auth_validation_public_key_path=%q
 virtual_file_io_mode='buffered'
-disk_usage_based_eviction={max_usage_pct=60,min_avail_bytes=0,period='5s'}
+disk_usage_based_eviction={max_usage_pct=60,min_avail_bytes=0,period='1s'}
 remote_storage=%s
 `, brokerHost, BrokerPort, PageserverPG, PageserverHTTP, upcallURL, token, PublicKeyPath, remoteStorage(s, "pageserver")),
 	}
