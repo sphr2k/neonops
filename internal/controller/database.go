@@ -179,6 +179,9 @@ func (r *DatabaseReconciler) reconcile(ctx context.Context, db *api.NeonDatabase
 	if err != nil {
 		return err
 	}
+	if err := r.Config.Images.supports(st); err != nil {
+		return err
+	}
 	if st.ActiveOperation != nil || cl.Status.Epoch != st.Epoch {
 		return waiting("ClusterRecovering", "NeonCluster %q is recovering", cl.Name)
 	}
@@ -435,7 +438,7 @@ func (r *DatabaseReconciler) ensureCompute(ctx context.Context, db *api.NeonData
 			SecurityContext: &corev1.PodSecurityContext{RunAsUser: new(int64(1000)), RunAsGroup: new(int64(1000)), RunAsNonRoot: new(true)},
 			Volumes:         []corev1.Volume{{Name: "config", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: name}}}},
 			Containers: []corev1.Container{{
-				Name: "compute", Image: r.Config.Images.Compute, Command: neon.ComputeCommand(name),
+				Name: "compute", Image: r.Config.Images.Compute[e.PostgresVersion], Command: neon.ComputeCommand(name),
 				Ports:        []corev1.ContainerPort{{Name: "postgres", ContainerPort: neon.ComputePort, Protocol: corev1.ProtocolTCP}},
 				VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/config", ReadOnly: true}},
 				Resources:    corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m"), corev1.ResourceMemory: resource.MustParse("256Mi")}},

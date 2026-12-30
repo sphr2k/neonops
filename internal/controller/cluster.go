@@ -179,6 +179,9 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cl *api.NeonCluster) 
 	if st.ActiveOperation != nil {
 		cl.Status.ActiveRequestID = st.ActiveOperation.RequestID
 	}
+	if err := r.Config.Images.supports(st); err != nil {
+		return err
+	}
 
 	// Nothing of an earlier epoch may run next to the new storage processes.
 	if err := r.stopPods(ctx, cl, func(p *corev1.Pod) bool { return p.Labels[labelEpoch] != strconv.FormatInt(st.Epoch, 10) }); err != nil {

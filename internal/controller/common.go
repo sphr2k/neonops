@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -39,7 +40,22 @@ const (
 	steadyInterval = time.Minute
 )
 
-type Images struct{ Storage, Compute, Operator string }
+type Images struct {
+	Storage, Operator string
+	// Compute maps every supported PostgreSQL major to its image.
+	Compute map[int]string
+}
+
+// supports refuses a cluster with data of a PostgreSQL major that the images cannot run. The pageserver
+// needs the binaries of every major too, so nothing of such a cluster may be replaced or started.
+func (i Images) supports(st *registry.State) error {
+	for _, id := range slices.Sorted(maps.Keys(st.Databases)) {
+		if v := st.Databases[id].PostgresVersion; i.Compute[v] == "" {
+			return blocked("UnsupportedPostgresVersion", "databaseID %q holds PostgreSQL %d data, which this version of NeonOps cannot run; nothing was changed, import its dump into a new NeonCluster", id, v)
+		}
+	}
+	return nil
+}
 
 // Config is shared by both controllers.
 type Config struct {

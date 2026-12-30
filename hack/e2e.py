@@ -8,7 +8,8 @@ import base64, json, os, subprocess, sys, tempfile, time
 from datetime import datetime
 
 NAME, S3, NET = "neonops-e2e", "neonops-e2e-s3", "kind"
-STORAGE, COMPUTE, OPERATOR = "neondatabase/neon:8464", "neondatabase/compute-node-v16:8464", os.environ.get("IMAGE", "ko.local/neonops:dev")
+PEAT = "ghcr.io/zabaca/peat/{}:release-2026-12-26"
+STORAGE, COMPUTE, OPERATOR = PEAT.format("storage"), {v: PEAT.format(f"compute-pg{v}") for v in (18, 19)}, os.environ.get("IMAGE", "ko.local/neonops:dev")
 TMP = tempfile.mkdtemp(prefix="neonops-e2e-")
 ENV = {**os.environ, "KUBECONFIG": f"{TMP}/kubeconfig"}
 T0 = time.time()
@@ -105,7 +106,7 @@ def location(prefix): return {"endpoint": f"http://{s3_ip}:9000", "region": "aut
 
 def database(name, **spec):
     return {"apiVersion": "neonops.sphr2k.io/v1alpha1", "kind": "NeonDatabase", "metadata": {"name": name},
-            "spec": {"clusterRef": "home", "databaseID": name, "postgresVersion": 16, "authSecretRef": f"{name}-auth", **spec}}
+            "spec": {"clusterRef": "home", "databaseID": name, "postgresVersion": 18 if name == "orders" else 19, "authSecretRef": f"{name}-auth", **spec}}
 
 
 SECRETS = lambda: [secret("s3", accessKeyID="e2e", secretAccessKey="e2e-password"), *(secret(f"{d}-auth", username="app", password=password(d)) for d in ("inventory", "orders", "restored", *BRANCHES)), secret("reader", password="reader-2"), secret("writer", password="writer-1")]
@@ -120,14 +121,14 @@ def kubernetes():
     sh("cilium", "status", "--wait", "--wait-duration", "5m")
     node = f"{NAME}-control-plane"
     sh("docker", "exec", node, "sh", "-c", "truncate -s 1G /cache.img && mkfs.ext4 -q /cache.img && mkdir -p /mnt/cache && mount -o loop /cache.img /mnt/cache && chmod 777 /mnt/cache")
-    for i in (STORAGE, COMPUTE, OPERATOR): sh("kind", "load", "docker-image", "--name", NAME, i)
+    for i in (STORAGE, *COMPUTE.values(), OPERATOR): sh("kind", "load", "docker-image", "--name", NAME, i)
     sh("kubectl", "create", "namespace", "apps")
     apply({"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": "small"}, "provisioner": "kubernetes.io/no-provisioner"},
           {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "small"}, "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
            "storageClassName": "small", "hostPath": {"path": "/mnt/cache"}, "persistentVolumeReclaimPolicy": "Retain"}})
     sh("kubectl", "apply", "-k", "config")
     sh("kubectl", "-n", "neonops-system", "patch", "deploy", "neonops", "--type=json", "-p", json.dumps([{"op": "add", "path": "/spec/template/spec/containers/0/args",
-       "value": [f"--storage-image={STORAGE}", f"--compute-image={COMPUTE}", f"--operator-image={OPERATOR}"]}, {"op": "replace", "path": "/spec/template/spec/containers/0/image", "value": OPERATOR},
+       "value": [f"--storage-image={STORAGE}", *(f"--compute-image={v}={i}" for v, i in COMPUTE.items()), f"--operator-image={OPERATOR}"]}, {"op": "replace", "path": "/spec/template/spec/containers/0/image", "value": OPERATOR},
        {"op": "replace", "path": "/spec/template/spec/containers/0/imagePullPolicy", "value": "IfNotPresent"}]))
     sh("kubectl", "-n", "neonops-system", "rollout", "status", "deploy/neonops", "--timeout=120s")
     log("Kubernetes and operator are up")
@@ -266,7 +267,7 @@ try:
     wait("remote deletion", lambda: not objects(timelines["copy"]) and not objects(timelines["leaf"])); assert objects(timelines["inventory"]) and markers_of("inventory") == ["inventory-1"]
     log("  ok, only the branches are gone")
 
-    log("Restore a dump")
+    log("Restore a dump of PostgreSQL 18 into 19")
     apply(database("restored", source={"databaseID": "orders", "dumps": location("backups/")}, deletionPolicy="Delete")); wait("restored", lambda: ready("neondatabase", "restored"))
     assert markers_of("restored") == ["orders-1"]; sql("restored", "insert into marker values('writable')"); sql("restored", "create index on marker(v)")
     gone = get("neondatabase", "restored")["status"]["tenantID"]; k("delete", "pod", "home-pageserver"); time.sleep(3)
