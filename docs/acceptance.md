@@ -4,7 +4,7 @@
 
 ## Release gate
 
-Use real pinned Neon images, a Kubernetes cluster with dynamic provisioning and an independent S3 endpoint. Test against the one provider in use. Record image digests, Kubernetes and CSI versions, backend, request IDs, timings, SQL evidence and LSNs. Redact credentials.
+Use the real pinned images, with one instance on each supported PostgreSQL major, a Kubernetes cluster with dynamic provisioning and an independent S3 endpoint. Test against the one provider in use. Record image digests, Kubernetes and CSI versions, backend, request IDs, timings, SQL evidence and LSNs. Redact credentials.
 
 | Scenario | Required observation |
 | --- | --- |
@@ -25,7 +25,7 @@ The implementation must behave this way because each case can destroy data. Thes
 | Missing index | Remove one required timeline index from a fixture with two databases. No partial cold attachment, empty replacement or public endpoint. |
 | Network partition | Leave the old writer running and isolate its node from Kubernetes. Verify the replacement stays blocked without fencing. |
 | Prune and reapply | Remove a database CR. Retain its claims and remote objects. Reapplication cannot allocate a replacement identity silently. |
-| Unsupported update | Reject an incompatible version before stopping healthy workloads. |
+| Unsupported update | Reject an incompatible version, such as data of a PostgreSQL major without an image, before stopping healthy workloads. |
 | Identity drift | Supply an unexpected attached generation, claim UID or input digest. Block and identify the mismatch. |
 
 ## Whole-cluster recovery drill
@@ -44,10 +44,17 @@ The implementation must behave this way because each case can destroy data. Thes
 | Storage access | Without a token the management APIs and the data ports refuse, `/metrics` answers. A Pod outside the cluster's components cannot reach the broker or the internal compute port. |
 | Branch | Contains every acknowledged commit. Parent and child diverge without affecting each other. |
 | Point in time | Contains the last commit before the requested time and none after it, also for a time before a branch or recovery. |
+| Shared instance | Two databases in one instance cannot reach each other. Adding, changing and deleting one does not restart it or touch the other. |
+| Placement | One database has an instance of its own, one is in an adopted instance. All keep their instance names after a total loss. |
+| Major upgrade | From 18 to 19 with a failed copy first, after which the old database serves again and nothing is retried. Then no acknowledged commit is lost, and roles, passwords, privileges and sequences are kept. The neighbours are not restarted. Record the interruption. |
+| Refused move | Downgrade, taken name, missing extension and unknown instance are refused while the database serves. |
+| Interrupted move | It completes after a restart of the operator and after a total loss during the copy. |
+| Move back | It does not collide with the closed copy. A point in time before the move comes from the old instance. |
+| Neighbours of a branch | They and their roles are gone from the branch before its Service opens. |
 | Users | ReadOnly and ReadWrite can do what the [specification](spec.md#users) says, also on later tables. Changes need no restart. A broken user leaves the database `Ready`. |
 | Users of a branch | The logins of the source are refused unless the branch declares them. |
-| Owner | A new password works after a restart. Another username is blocked. |
+| Owner | A new password works without a restart. Another username is blocked. |
 | Failed dump | `LastBackupSucceeded` is False and the phase `Degraded`. The database stays `Ready`. |
-| Dump | Contents equal the source at the time of the dump. The Service opens only after the import. |
-| Deletion | `Delete` waits for dependent branches, then removes the remote objects of that database only. |
+| Dump | Contents equal the source at the time of the dump, also in a newer PostgreSQL major. The Service opens only after the import. |
+| Deletion | `Delete` waits for dependent branches, then removes the database, and with the last one the remote objects of its instance only. |
 | Total loss | Branches survive the recovery drill with their own history. |

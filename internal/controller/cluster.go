@@ -29,7 +29,8 @@ import (
 )
 
 // +kubebuilder:rbac:groups=neonops.sphr2k.io,resources=neonclusters;neondatabases,verbs=get;list;watch;update;patch
-// +kubebuilder:rbac:groups=neonops.sphr2k.io,resources=neonclusters/status;neondatabases/status;neonclusters/finalizers;neondatabases/finalizers,verbs=update;patch
+// +kubebuilder:rbac:groups=neonops.sphr2k.io,resources=neoninstances,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=neonops.sphr2k.io,resources=neonclusters/status;neondatabases/status;neoninstances/status;neonclusters/finalizers;neondatabases/finalizers;neoninstances/finalizers,verbs=update;patch
 // +kubebuilder:rbac:groups="",resources=pods;services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;update;patch;delete
@@ -179,6 +180,9 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cl *api.NeonCluster) 
 	if st.ActiveOperation != nil {
 		cl.Status.ActiveRequestID = st.ActiveOperation.RequestID
 	}
+	if err := r.Config.Images.supports(st); err != nil {
+		return err
+	}
 
 	// Nothing of an earlier epoch may run next to the new storage processes.
 	if err := r.stopPods(ctx, cl, func(p *corev1.Pod) bool { return p.Labels[labelEpoch] != strconv.FormatInt(st.Epoch, 10) }); err != nil {
@@ -186,8 +190,8 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cl *api.NeonCluster) 
 	}
 	if st.ActiveOperation != nil && len(st.Claims) == 0 {
 		// Inspect everything before attaching anything.
-		for _, db := range st.Databases {
-			if err := verifyRemote(ctx, store.Objects, db); err != nil {
+		for name, i := range st.Instances {
+			if err := verifyRemote(ctx, store.Objects, name, i); err != nil {
 				return err
 			}
 		}
@@ -205,23 +209,23 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cl *api.NeonCluster) 
 	if st.ActiveOperation == nil {
 		return nil
 	}
-	if err := r.recoverDatabases(ctx, cl, store, inst.OwnerID, pageserver(cl, keys)); err != nil {
+	if err := r.recoverInstances(ctx, cl, store, inst.OwnerID, pageserver(cl, keys)); err != nil {
 		return err
 	}
 	cl.Status.ActiveRequestID = ""
 	return nil
 }
 
-// recoverDatabases attaches every tenant and continues each database on a new branch of
+// recoverInstances attaches every tenant and continues each instance on a new branch of
 // its last timeline. The old timeline itself cannot be written again: its remote end is
 // usually in the middle of the WAL stream, where the previous record is unknown and
 // PostgreSQL refuses to start in read-write mode. A branch may start there. Its own ID also
 // keeps new WAL apart from the archived WAL of the lost safekeeper.
-func (r *ClusterReconciler) recoverDatabases(ctx context.Context, cl *api.NeonCluster, store *registry.Store, ownerID string, ps *neon.Pageserver) error {
+func (r *ClusterReconciler) recoverInstances(ctx context.Context, cl *api.NeonCluster, store *registry.Store, ownerID string, ps *neon.Pageserver) error {
 	st, err := store.Update(ctx, ownerID, func(s *registry.State) error {
-		for id, db := range s.Databases {
-			if db.State == registry.Created && s.ActiveOperation != nil && s.ActiveOperation.Branches[id] == "" {
-				s.ActiveOperation.Branches[id] = randomID()
+		for name, i := range s.Instances {
+			if i.State == registry.Created && s.ActiveOperation != nil && s.ActiveOperation.Branches[name] == "" {
+				s.ActiveOperation.Branches[name] = randomID()
 			}
 		}
 		return nil
@@ -230,33 +234,33 @@ func (r *ClusterReconciler) recoverDatabases(ctx context.Context, cl *api.NeonCl
 		return err
 	}
 	conf := neon.NewTenantConfig(cl.Spec.Volumes.Pageserver.Size.Value())
-	for id, branch := range st.ActiveOperation.Branches {
-		db := st.Databases[id]
-		if err := ensureTenant(ctx, ps, store, ownerID, db, conf); err != nil {
+	for name, branch := range st.ActiveOperation.Branches {
+		i := st.Instances[name]
+		if err := ensureTenant(ctx, ps, store, ownerID, i.TenantID, conf); err != nil {
 			return err
 		}
-		if old, err := ps.Timeline(ctx, db.TenantID, db.TimelineID); errors.Is(err, neon.ErrNotFound) {
-			return needsRecovery("TimelineMissing", "database %q: timeline %s was not recovered", id, db.TimelineID)
+		if old, err := ps.Timeline(ctx, i.TenantID, i.TimelineID); errors.Is(err, neon.ErrNotFound) {
+			return needsRecovery("TimelineMissing", "instance %q: timeline %s was not recovered", name, i.TimelineID)
 		} else if err != nil || !old.Active() {
-			return progressing("Attaching", "timeline of database %q is not active yet", id)
+			return progressing("Attaching", "timeline of instance %q is not active yet", name)
 		}
-		if tl, err := ps.Timeline(ctx, db.TenantID, branch); errors.Is(err, neon.ErrNotFound) {
-			if err := ps.Branch(ctx, db.TenantID, branch, db.TimelineID, nil); err != nil {
-				return progressing("Branching", "database %q: %v", id, err)
+		if tl, err := ps.Timeline(ctx, i.TenantID, branch); errors.Is(err, neon.ErrNotFound) {
+			if err := ps.Branch(ctx, i.TenantID, branch, i.TimelineID, nil); err != nil {
+				return progressing("Branching", "instance %q: %v", name, err)
 			}
-			return progressing("Branching", "database %q continues on timeline %s", id, branch)
+			return progressing("Branching", "instance %q continues on timeline %s", name, branch)
 		} else if err != nil || !tl.Active() {
-			return progressing("Branching", "timeline %s of database %q is not active yet", branch, id)
+			return progressing("Branching", "timeline %s of instance %q is not active yet", branch, name)
 		}
 	}
 	_, err = store.Update(ctx, ownerID, func(s *registry.State) error {
 		if s.ActiveOperation == nil {
 			return nil
 		}
-		for id, branch := range s.ActiveOperation.Branches {
-			db := s.Databases[id]
-			db.Ancestors, db.TimelineID = append(db.Ancestors, db.TimelineID), branch
-			s.Databases[id] = db
+		for name, branch := range s.ActiveOperation.Branches {
+			i := s.Instances[name]
+			i.Ancestors, i.TimelineID = append(i.Ancestors, i.TimelineID), branch
+			s.Instances[name] = i
 		}
 		s.CompletedRequests = append(s.CompletedRequests, s.ActiveOperation.RequestID)
 		s.ActiveOperation = nil
@@ -305,6 +309,15 @@ func (r *ClusterReconciler) delete(ctx context.Context, cl *api.NeonCluster) (bo
 	for _, db := range dbs.Items {
 		if db.Spec.ClusterRef == cl.Name {
 			return false, progressing("DatabasesExist", "deletion waits for NeonDatabase %q", db.Name)
+		}
+	}
+	instances := &api.NeonInstanceList{}
+	if err := r.List(ctx, instances, client.InNamespace(cl.Namespace)); err != nil {
+		return false, err
+	}
+	for _, i := range instances.Items {
+		if i.Spec.ClusterRef == cl.Name {
+			return false, progressing("InstancesExist", "deletion waits for NeonInstance %q", i.Name)
 		}
 	}
 	if err := r.stopPods(ctx, cl, func(*corev1.Pod) bool { return true }); err != nil {

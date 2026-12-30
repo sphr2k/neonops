@@ -6,14 +6,14 @@ The [API proposal](spec.md) targets a single trusted administrative domain. Use 
 
 ```mermaid
 flowchart TD
-  Git[GitOps] --> CR[Cluster and database CRs]
+  Git[GitOps] --> CR[Cluster, instance and database CRs]
   CR --> Op[NeonOps reconciler]
   Op --> Registry[(S3 registry and journal)]
   Op -->|management API| PS[Pageserver]
   PS -->|re-attach, validate| Op
   Op -->|manage| K[Pods, PVCs, Services and Jobs]
-  App[Application] --> Svc[SQL Service]
-  Svc --> C[Compute per timeline]
+  App[Application] --> Svc[SQL Service per database]
+  Svc --> C[Compute per instance]
   C -->|page reads| PS
   C -->|WAL| SK[Safekeeper]
   SK -->|WAL stream| PS
@@ -30,7 +30,8 @@ The operator owns lifecycle decisions. SQL traffic flows directly to compute. Th
 | Broker | Deployment and Service | Stateless restart |
 | Pageserver | Singleton Pod, Service, dedicated PVC | Reuse the known claim. Replace a lost one and attach every tenant at a higher generation. |
 | Safekeeper | Singleton Pod, Service, dedicated PVC | Preserve local WAL, block unexplained volume replacement |
-| Compute | One Pod per active timeline, stable Service | Regenerate configuration and prove previous writer stopped |
+| Compute | One Pod per NeonInstance | Regenerate configuration and prove previous writer stopped |
+| Database | Service and Secret per NeonDatabase | Created, closed and removed through SQL, without a restart |
 | Finite operation | Job with bounded lifetime and scoped identity | Resume from durable evidence |
 | Operator | Deployment with leader election | Read authoritative state before acting |
 
@@ -40,7 +41,9 @@ Use owner references on disposable children and explicit retention for claims. L
 
 **Cluster reconciliation** validates storage capabilities, binds the installation, creates or verifies claims, starts the broker and storage Pods, checks management endpoints and coordinates storage-wide operations. Maintain a Kubernetes installation Secret with a randomly generated identity bound to the remote record. Loss of that identity requires explicit recovery. A copied Secret cannot prove exclusive ownership.
 
-**Database reconciliation** waits for cluster readiness. Reserve the tenant and timeline IDs in the registry before calling Neon. Configure the tenant, wait for the exact generation to become Active, create or inspect the recorded timeline, then render compute configuration. Verify SQL before enabling the endpoint. A timeout after creation requires inspection of the same ID. Never allocate a replacement ID on retry.
+**Database reconciliation** waits for cluster readiness. It places a new database and records the instance, with its name, tenant and timeline IDs, in the registry before anything exists. Then it creates the NeonInstance if it is missing and belongs to NeonOps, waits until the instance serves, and creates or opens the database, its owner and its users through SQL. The Service opens last. After that a missing database is never created again. If the spec asks for another instance, it [moves the database](spec.md#moving-a-database), one step per reconcile, with every step in the registry first.
+
+**Instance reconciliation** configures the tenant, waits for the exact generation to become Active, creates or inspects the recorded timeline and runs the Pod. Before a new Pod serves, it verifies tenant and timeline, closes the databases that are only retained and, in a branch, drops those that the registry does not place there. It stops an `Auto` instance without databases, and deletes the data of an instance that nobody needs. A timeout after creation requires inspection of the same ID. Never allocate a replacement ID on retry.
 
 **Shared mutation coordinator** serializes changes to a cluster registry with conditional writes. Cluster recovery excludes all database mutations. Only the current owner and active operation may advance the journal. Reconcile from watches on CRs and children, plus bounded requeues for remote transitions. Return after each asynchronous step. Treat status as a projection that can be discarded.
 

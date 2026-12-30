@@ -3,48 +3,45 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
-	api "github.com/sphr2k/neonops/api/v1alpha1"
 	"github.com/sphr2k/neonops/internal/neon"
 	"github.com/sphr2k/neonops/internal/registry"
 )
 
-// newDatabase describes a databaseID that does not exist yet. The state may be read again
-// after a conflict, so it must not allocate anything itself.
-func newDatabase(db *api.NeonDatabase, st *registry.State, tenantID, timelineID string) (registry.Database, error) {
-	e := registry.Database{Name: db.Name, TenantID: tenantID, TimelineID: timelineID, PostgresVersion: db.Spec.PostgresVersion, State: registry.Reserved}
-	s := db.Spec.Source
-	if s == nil {
-		return e, nil
+// ensureTimeline makes the pageserver serve the recorded timeline of an instance.
+func ensureTimeline(ctx context.Context, name string, s *storage, ownerID string, i registry.Instance) error {
+	if err := ensureTenant(ctx, s.ps, s.store, ownerID, i.TenantID, s.conf); err != nil {
+		return err
 	}
-	if s.Dumps != nil {
-		e.Importing = true
-		return e, nil
+	tl, err := s.ps.Timeline(ctx, i.TenantID, i.TimelineID)
+	if errors.Is(err, neon.ErrNotFound) {
+		if i.State != registry.Reserved {
+			return needsRecovery("TimelineMissing", "timeline %s existed and is gone", i.TimelineID)
+		}
+		return createTimeline(ctx, name, s, ownerID, i)
 	}
-	src, ok := st.Databases[s.DatabaseID]
-	switch {
-	case !ok:
-		return e, waiting("SourceMissing", "source %q does not exist in this cluster", s.DatabaseID)
-	case src.State == registry.Deleting:
-		return e, blocked("SourceDeleting", "source %q is being deleted, choose another one", s.DatabaseID)
-	case src.State != registry.Created || src.Importing:
-		return e, waiting("SourceNotReady", "source %q is still being created", s.DatabaseID)
-	case src.PostgresVersion != db.Spec.PostgresVersion:
-		return e, blocked("VersionMismatch", "source %q holds PostgreSQL %d data", s.DatabaseID, src.PostgresVersion)
+	if err != nil {
+		return progressing("PageserverUnavailable", "%v", err)
 	}
-	e.TenantID, e.Owner, e.Source = src.TenantID, src.Owner, &registry.Source{DatabaseID: s.DatabaseID}
-	if s.Time != nil {
-		e.Source.Time = s.Time.UTC().Format(time.RFC3339)
+	if !tl.Active() {
+		return progressing("TimelineNotActive", "timeline %s is %s", i.TimelineID, tl.State)
 	}
-	if e.PostgresName = src.PostgresName; e.PostgresName == "" {
-		e.PostgresName = s.DatabaseID
+	if i.State == registry.Reserved {
+		// From here on the timeline may only be recovered, never created.
+		_, err = s.store.Update(ctx, ownerID, func(s *registry.State) error {
+			cur := s.Instances[name]
+			cur.State = registry.Created
+			s.Instances[name] = cur
+			return nil
+		})
 	}
-	return e, nil
+	return err
 }
 
-// createTimeline creates the reserved timeline of a database, empty or as a branch.
-func createTimeline(ctx context.Context, id string, s *storage, ownerID string, e registry.Database) error {
+// createTimeline creates the reserved timeline of an instance, empty or as a branch.
+func createTimeline(ctx context.Context, name string, s *storage, ownerID string, e registry.Instance) error {
 	if e.Source == nil {
 		if err := s.ps.CreateTimeline(ctx, e.TenantID, e.TimelineID, e.PostgresVersion); err != nil {
 			return progressing("CreatingTimeline", "%v", err)
@@ -58,27 +55,22 @@ func createTimeline(ctx context.Context, id string, s *storage, ownerID string, 
 		}
 		// Record the position first. It keeps the source from being deleted and makes a retry create the same branch.
 		st, err := s.store.Update(ctx, ownerID, func(st *registry.State) error {
-			for other, db := range st.Databases {
-				if db.State != registry.Deleting {
-					continue
-				}
-				for _, t := range db.Timelines() {
-					if t == from.Timeline {
-						return blocked("SourceDeleting", "database %q is being deleted", other)
-					}
+			for other, i := range st.Instances {
+				if i.State == registry.Deleting && slices.Contains(i.Timelines(), from.Timeline) {
+					return blocked("SourceDeleting", "instance %q is being deleted", other)
 				}
 			}
-			cur := st.Databases[id]
+			cur := st.Instances[name]
 			if cur.Source != nil && cur.Source.TimelineID == "" {
 				cur.Source.TimelineID, cur.Source.LSN = from.Timeline, from.LSN.String()
 			}
-			st.Databases[id] = cur
+			st.Instances[name] = cur
 			return nil
 		})
 		if err != nil {
 			return err
 		}
-		e = st.Databases[id]
+		e = st.Instances[name]
 	}
 	var at neon.LSN
 	if err := at.UnmarshalText([]byte(e.Source.LSN)); err != nil {
@@ -103,7 +95,8 @@ func branchPoint(ctx context.Context, s *storage, source *registry.Source) (*neo
 	if err != nil {
 		return nil, err
 	}
-	src := st.Databases[source.DatabaseID]
+	src := st.Instances[source.Instance]
+	_, running := st.Residents(source.Instance)
 	// The end of the acknowledged WAL. The pageserver usually lags a little behind. Without a
 	// running compute the safekeeper may hold WAL that nobody will ever commit.
 	var end neon.LSN
@@ -112,7 +105,7 @@ func branchPoint(ctx context.Context, s *storage, source *registry.Source) (*neo
 	case errors.Is(err, neon.ErrNotFound): // Nothing was written since the last recovery.
 	case err != nil:
 		return nil, progressing("SafekeeperUnavailable", "%v", err)
-	case src.Name == "":
+	case len(running) == 0:
 		end = wal.CommitLSN
 	default:
 		end = wal.FlushLSN
@@ -134,7 +127,7 @@ func branchPoint(ctx context.Context, s *storage, source *registry.Source) (*neo
 	}
 	p, err := s.ps.PointAt(ctx, src.TenantID, src.TimelineID, at)
 	if errors.Is(err, neon.ErrNoHistory) {
-		return nil, blocked("HistoryUnavailable", "database %q has no retained history at %s, create the NeonDatabase again with a later time", source.DatabaseID, source.Time)
+		return nil, blocked("HistoryUnavailable", "instance %q has no retained history at %s, create the NeonDatabase again with a later time", source.Instance, source.Time)
 	}
 	if err != nil {
 		return nil, progressing("PageserverUnavailable", "%v", err)

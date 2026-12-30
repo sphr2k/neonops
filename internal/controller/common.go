@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -14,12 +15,16 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	api "github.com/sphr2k/neonops/api/v1alpha1"
+	"github.com/sphr2k/neonops/internal/neon"
 	"github.com/sphr2k/neonops/internal/registry"
 	"github.com/sphr2k/neonops/internal/workload"
 )
@@ -29,7 +34,7 @@ const (
 
 	labelCluster   = "neonops.sphr2k.io/cluster"
 	labelComponent = "neonops.sphr2k.io/component"
-	labelDatabase  = "neonops.sphr2k.io/database"
+	labelInstance  = "neonops.sphr2k.io/instance"
 	labelEpoch     = "neonops.sphr2k.io/epoch"
 	labelServing   = "neonops.sphr2k.io/serving"
 
@@ -39,9 +44,24 @@ const (
 	steadyInterval = time.Minute
 )
 
-type Images struct{ Storage, Compute, Operator string }
+type Images struct {
+	Storage, Operator string
+	// Compute maps every supported PostgreSQL major to its image.
+	Compute map[int]string
+}
 
-// Config is shared by both controllers.
+// supports refuses a cluster with data of a PostgreSQL major that the images cannot run. The pageserver
+// needs the binaries of every major too, so nothing of such a cluster may be replaced or started.
+func (i Images) supports(st *registry.State) error {
+	for _, name := range slices.Sorted(maps.Keys(st.Instances)) {
+		if v := st.Instances[name].PostgresVersion; i.Compute[v] == "" {
+			return blocked("UnsupportedPostgresVersion", "instance %q holds PostgreSQL %d data, which this version of NeonOps cannot run; nothing was changed, import its dump into a new NeonCluster", name, v)
+		}
+	}
+	return nil
+}
+
+// Config is shared by all controllers.
 type Config struct {
 	Images Images
 	// UpcallURL is where pageservers reach this operator.
@@ -93,6 +113,8 @@ func classify(err error) (*stateError, time.Duration) {
 		state = &stateError{api.PhaseRecoveryRequired, "ClaimLost", claim.Error()}
 	case errors.Is(err, registry.ErrNotOwner):
 		state = &stateError{api.PhaseRecoveryRequired, "ForeignOwner", err.Error()}
+	case errors.Is(err, registry.ErrSchema):
+		state = &stateError{api.PhaseBlocked, "UnsupportedRegistry", err.Error() + "; nothing was changed, go back to the version that wrote it, or import a dump into a new NeonCluster"}
 	case errors.As(err, &conflict):
 		state = &stateError{api.PhaseBlocked, "ResourceConflict", conflict.Error() + ", delete it or choose another name"}
 	case errors.As(err, &outage):
@@ -120,6 +142,7 @@ func setCondition(conditions *[]metav1.Condition, generation int64, kind string,
 // sideConditions degrade a working database without touching Ready.
 var sideConditions = []struct{ kind, prefix string }{
 	{api.DataIntact, "data: "},
+	{api.MemorySufficient, "memory: "},
 	{api.UsersReady, "users: "},
 	{api.LastBackupSucceeded, "backup: "},
 	{api.ContinuousArchiving, "archiving: "},
@@ -189,6 +212,89 @@ func announce(rec events.EventRecorder, obj client.Object, old api.Phase, state 
 		}
 		event(bad, c.Reason, fmt.Sprintf("%s is %s: %s", c.Type, c.Status, c.Message))
 	}
+}
+
+// enqueue reconciles the objects of a list in the same namespace that match a changed object.
+func enqueue(c client.Client, list client.ObjectList, match func(o, changed client.Object) bool) handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, changed client.Object) []reconcile.Request {
+		list := list.DeepCopyObject().(client.ObjectList)
+		if err := c.List(ctx, list, client.InNamespace(changed.GetNamespace())); err != nil {
+			return nil
+		}
+		var out []reconcile.Request
+		_ = meta.EachListItem(list, func(item runtime.Object) error {
+			if o := item.(client.Object); match(o, changed) {
+				out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(o)})
+			}
+			return nil
+		})
+		return out
+	})
+}
+
+// open returns the cluster and its registry if this installation may change it.
+func (c Config) open(ctx context.Context, kube client.Client, ns, cluster string) (*api.NeonCluster, *registry.Store, *registry.State, error) {
+	cl := &api.NeonCluster{}
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: ns, Name: cluster}, cl); apierrors.IsNotFound(err) {
+		return nil, nil, nil, waiting("ClusterMissing", "waiting for NeonCluster %q", cluster)
+	} else if err != nil {
+		return nil, nil, nil, err
+	}
+	cfg, err := s3Config(ctx, kube, cl)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	inst, err := LoadInstallation(ctx, kube, cl.Namespace, cl.Name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if inst == nil {
+		return nil, nil, nil, waiting("ClusterNotReady", "NeonCluster %q has no installation yet", cl.Name)
+	}
+	store := c.store(cfg, cl.Spec.ClusterID)
+	st, _, err := store.Load(ctx)
+	if errors.Is(err, registry.ErrNotFound) {
+		return nil, nil, nil, waiting("ClusterNotReady", "NeonCluster %q has no registry", cl.Name)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if st.OwnerID != inst.OwnerID {
+		return nil, nil, nil, registry.ErrNotOwner
+	}
+	return cl, store, st, nil
+}
+
+// settled returns an error unless the storage of the cluster works and belongs to this epoch.
+func settled(cl *api.NeonCluster, st *registry.State) error {
+	if st.ActiveOperation != nil || cl.Status.Epoch != st.Epoch {
+		return waiting("ClusterRecovering", "NeonCluster %q is recovering", cl.Name)
+	}
+	if !conditionTrue(cl.Status.Conditions, api.Ready) {
+		return waiting("ClusterNotReady", "waiting for NeonCluster %q", cl.Name)
+	}
+	return nil
+}
+
+// storage is everything that an instance needs from its cluster.
+type storage struct {
+	ps    *neon.Pageserver
+	sk    *neon.Safekeeper
+	keys  *neon.Keys
+	store *registry.Store
+	conf  neon.TenantConfig
+}
+
+func openStorage(ctx context.Context, c client.Client, cl *api.NeonCluster, store *registry.Store) (*storage, error) {
+	keys, err := loadKeys(ctx, c, cl)
+	if err != nil {
+		return nil, err
+	}
+	return &storage{pageserver(cl, keys), safekeeper(cl, keys), keys, store, neon.NewTenantConfig(cl.Spec.Volumes.Pageserver.Size.Value())}, nil
+}
+
+func conditionTrue(conditions []metav1.Condition, kind string) bool {
+	return meta.IsStatusConditionTrue(conditions, kind)
 }
 
 func secretValues(ctx context.Context, c client.Client, ns, name string, keys ...string) ([]string, error) {

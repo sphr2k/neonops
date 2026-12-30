@@ -44,11 +44,15 @@ func (r *DatabaseReconciler) ensureBackup(ctx context.Context, db *api.NeonDatab
 			return err
 		}
 	}
+	image := r.Config.Images.Compute[db.Status.PostgresVersion]
+	if image == "" {
+		return nil // An existing CronJob keeps its images and goes on dumping.
+	}
 	conn := func(env, key string) corev1.EnvVar {
 		return corev1.EnvVar{Name: env, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: connectionName(db)}, Key: key}}}
 	}
-	dump := corev1.Container{Name: "dump", Image: r.Config.Images.Compute, VolumeMounts: workMount(),
+	dump := corev1.Container{Name: "dump", Image: image, VolumeMounts: workMount(),
 		Command: []string{"/usr/local/bin/pg_dump", "--format=custom", "--file=/work/dump"},
 		Env:     []corev1.EnvVar{conn("PGHOST", "host"), conn("PGPORT", "port"), conn("PGDATABASE", "dbname"), conn("PGUSER", "username"), conn("PGPASSWORD", "password")}}
 	upload := corev1.Container{Name: "upload", Image: r.Config.Images.Operator, VolumeMounts: workMount(),

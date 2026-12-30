@@ -18,6 +18,9 @@ spec:
     - jsonPath: .spec.clusterRef
       name: Cluster
       type: string
+    - jsonPath: .status.instance
+      name: Instance
+      type: string
     - jsonPath: .status.conditions[?(@.type=="Available")].status
       name: Available
       type: string
@@ -62,7 +65,8 @@ spec:
                 type: boolean
               authSecretRef:
                 description: AuthSecretRef names a Secret with username and password
-                  of the owner. The username cannot change.
+                  of the owner. The username cannot change and must be unique in the
+                  instance.
                 minLength: 1
                 type: string
               backup:
@@ -134,7 +138,7 @@ spec:
                 description: DatabaseID is the stable identity in the registry and
                   the PostgreSQL database name. A branch keeps the PostgreSQL name
                   of its source.
-                pattern: ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$
+                pattern: ^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$
                 type: string
                 x-kubernetes-validations:
                 - message: reserved database name
@@ -147,9 +151,26 @@ spec:
                 - Retain
                 - Delete
                 type: string
+              instanceRef:
+                description: InstanceRef puts the database into this NeonInstance.
+                  Changing it moves the database.
+                minLength: 1
+                type: string
+              memory:
+                anyOf:
+                - type: integer
+                - type: string
+                description: |-
+                  Memory gives the database an instance of its own with this request and limit. Without it, it shares one.
+                  Adding or removing it moves the database.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
               postgresVersion:
+                description: PostgresVersion is the major version. Use 19 for new
+                  databases. A higher one moves the database to another instance.
                 enum:
-                - 16
+                - 18
+                - 19
                 type: integer
               source:
                 description: Source starts a new databaseID as a branch, a past state
@@ -231,7 +252,8 @@ spec:
                       - ReadWrite
                       type: string
                     name:
-                      description: Name is the PostgreSQL role.
+                      description: Name is the PostgreSQL role. It must be unique
+                        in the instance.
                       maxLength: 40
                       pattern: ^[a-z]([a-z0-9-]*[a-z0-9])?$
                       type: string
@@ -265,9 +287,13 @@ spec:
             - message: a database cannot be a branch of itself
               rule: '!has(self.source) || has(self.source.dumps) || self.source.databaseID
                 != self.databaseID'
-            - message: clusterRef, databaseID and postgresVersion are immutable
+            - message: clusterRef and databaseID are immutable
               rule: self.clusterRef == oldSelf.clusterRef && self.databaseID == oldSelf.databaseID
-                && self.postgresVersion == oldSelf.postgresVersion
+            - message: set either memory or instanceRef
+              rule: '!has(self.instanceRef) || !has(self.memory)'
+            - message: a branch or a past state gets an instance of its own, remove
+                instanceRef
+              rule: '!has(self.instanceRef) || !has(self.source) || has(self.source.dumps)'
           status:
             properties:
               backup:
@@ -360,6 +386,9 @@ spec:
                 - port
                 - secretName
                 type: object
+              instance:
+                description: Instance is the NeonInstance that holds the database.
+                type: string
               message:
                 description: Message explains the phase. It is empty while everything
                   is in order.
@@ -380,6 +409,9 @@ spec:
                 - Degraded
                 - Ready
                 type: string
+              postgresVersion:
+                description: PostgresVersion is the major version of that instance.
+                type: integer
               recovery:
                 description: Recovery is what survives the loss of all local volumes.
                 properties:

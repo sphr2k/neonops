@@ -10,7 +10,7 @@ Kubernetes operator that runs self-hosted Neon Postgres on a small cluster. Comm
 kubectl apply -k "github.com/sphr2k/neonops/config?ref=<version>"
 ```
 
-Then apply a [NeonCluster and a NeonDatabase](docs/spec.md#user-outcome). Applications read host and credentials from the Secret `<name>-connection`. To go back in time or to copy a database, see [branches and point-in-time recovery](docs/spec.md#branches-point-in-time-recovery-and-dumps). After losing the cluster, follow [bootstrap intent](docs/spec.md#bootstrap-intent).
+Then apply a [NeonCluster and a NeonDatabase](docs/spec.md#user-outcome). NeonOps creates the [PostgreSQL instances](docs/spec.md#instances). Applications read host and credentials from the Secret `<name>-connection`. To go back in time or to copy a database, see [branches and point-in-time recovery](docs/spec.md#branches-point-in-time-recovery-and-dumps). After losing the cluster, follow [bootstrap intent](docs/spec.md#bootstrap-intent).
 
 The operator image is `ghcr.io/sphr2k/neonops`, for amd64 and arm64. Set its version and digest in both `image` and `OPERATOR_IMAGE` of the Deployment; the operator uses its own image to upload backups.
 
@@ -22,13 +22,13 @@ The operator image is `ghcr.io/sphr2k/neonops`, for amd64 and arm64. Set its ver
 
 Bottomless PostgreSQL: object storage is the primary store, local disks are a cache. A database can outgrow the pageserver volume. PostgreSQL with S3 backups, such as CloudNativePG, still needs the full data directory on local disk.
 
-NeonOps serves one administrator on one cluster with one S3 provider and one PostgreSQL major version.
+NeonOps serves one administrator on one cluster with one S3 provider and PostgreSQL 18 or 19. It runs the images of [Peat](https://github.com/Zabaca/peat), a maintained fork of Neon. An installation from before the instances [moves through a dump](docs/recovery.md#moving-from-an-older-registry).
 
 ## What survives a cluster rebuild?
 
 Local persistent volumes serve normal restarts. Object storage holds Neon data and a separate operator registry. After loss of all local volumes, an administrator fences the old installation and authorizes recovery against the same registry. The operator rebuilds the database up to a verified remote recovery point. Recent acknowledged transactions can be lost.
 
-NeonOps runs one pageserver, one safekeeper and one writable compute per active timeline. It accepts downtime. A separate PostgreSQL database for control metadata is unnecessary in this design.
+NeonOps runs one pageserver, one safekeeper and one PostgreSQL Pod per instance. Small databases share an instance. It accepts downtime. A separate PostgreSQL database for control metadata is unnecessary in this design.
 
 ## Design documents
 
@@ -44,6 +44,7 @@ NeonOps runs one pageserver, one safekeeper and one writable compute per active 
 3. [Journal operations and require explicit takeover](docs/adr/0003-recovery.md)
 4. [One phase for people, one condition per question](docs/adr/0004-status.md)
 5. [Create users through SQL as members of two groups](docs/adr/0005-users.md)
+6. [Declare databases and derive instances](docs/adr/0006-instances.md)
 
 ## License
 

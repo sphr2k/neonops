@@ -20,12 +20,12 @@ func TestNewestDump(t *testing.T) {
 }
 
 func TestDependents(t *testing.T) {
-	st := &State{Databases: map[string]Database{
+	st := &State{Instances: map[string]Instance{
 		"main":     {TimelineID: "m2", Ancestors: []string{"m1"}},
-		"old":      {TimelineID: "o", Source: &Source{DatabaseID: "main", TimelineID: "m1"}}, // branched before a recovery
-		"reserved": {TimelineID: "r", Source: &Source{DatabaseID: "main"}},
+		"old":      {TimelineID: "o", Source: &Source{Instance: "main", TimelineID: "m1"}}, // branched before a recovery
+		"reserved": {TimelineID: "r", Source: &Source{Instance: "main"}},
 		// Requested from old, but the time lies before old branched from main.
-		"past": {TimelineID: "p", Source: &Source{DatabaseID: "old", TimelineID: "m1"}},
+		"past": {TimelineID: "p", Source: &Source{Instance: "old", TimelineID: "m1"}},
 	}}
 	if got := st.Dependents("main"); !slices.Equal(got, []string{"old", "past", "reserved"}) {
 		t.Error(got)
@@ -33,7 +33,7 @@ func TestDependents(t *testing.T) {
 	if got := st.Dependents("old"); got != nil {
 		t.Error(got)
 	}
-	if got := st.Databases["main"].Timelines(); !slices.Equal(got, []string{"m2", "m1"}) {
+	if got := st.Instances["main"].Timelines(); !slices.Equal(got, []string{"m2", "m1"}) {
 		t.Error(got)
 	}
 }
