@@ -145,3 +145,9 @@ func (o *S3Objects) List(ctx context.Context, prefix string, max int32) ([]strin
 	}
 	return keys, nil
 }
+
+// Delete removes one object. The batch call needs a checksum that not every S3 service accepts from this SDK.
+func (o *S3Objects) Delete(ctx context.Context, key string) error {
+	_, err := o.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &o.cfg.Bucket, Key: aws.String(o.cfg.Prefix + key)})
+	return o.unavailable(err)
+}

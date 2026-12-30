@@ -3,6 +3,8 @@ package controller
 import (
 	"context"
 	"errors"
+	"regexp"
+	"slices"
 	"strings"
 
 	api "github.com/sphr2k/neonops/api/v1alpha1"
@@ -32,6 +34,10 @@ func (r *DatabaseReconciler) purge(ctx context.Context, db *api.NeonDatabase, cl
 	if err != nil {
 		return err
 	}
+	archives, err := archivedWAL(st, id)
+	if err != nil {
+		return err
+	}
 	s, err := r.storage(ctx, cl, store)
 	if err != nil {
 		return err
@@ -55,6 +61,13 @@ func (r *DatabaseReconciler) purge(ctx context.Context, db *api.NeonDatabase, cl
 			return progressing("DeletingData", "%v", err)
 		}
 	}
+	// The safekeeper deletes nothing in object storage for a timeline from before a recovery, because it
+	// does not know it. For the others it has ended all uploads before it answers.
+	for _, prefix := range archives {
+		if err := deleteArchive(ctx, store.Objects, prefix); err != nil {
+			return err
+		}
+	}
 	_, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error {
 		delete(s.Databases, id)
 		if !shared {
@@ -63,6 +76,44 @@ func (r *DatabaseReconciler) purge(ctx context.Context, db *api.NeonDatabase, cl
 		return nil
 	})
 	return err
+}
+
+var neonID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// archivedWAL returns where the WAL of a database is archived. Everything below these prefixes gets
+// deleted, so it refuses all identities that could match more than the timelines of this database.
+func archivedWAL(st *registry.State, id string) ([]string, error) {
+	e, prefixes := st.Databases[id], []string{}
+	for _, t := range e.Timelines() {
+		if !neonID.MatchString(e.TenantID) || !neonID.MatchString(t) {
+			return nil, needsRecovery("RegistryInvalid", "database %q has an invalid tenant %q or timeline %q", id, e.TenantID, t)
+		}
+		for other, d := range st.Databases {
+			if other != id && slices.Contains(d.Timelines(), t) {
+				return nil, needsRecovery("RegistryInvalid", "databases %q and %q share timeline %s", id, other, t)
+			}
+		}
+		prefixes = append(prefixes, "safekeeper/"+e.TenantID+"/"+t+"/")
+	}
+	return prefixes, nil
+}
+
+// deleteArchive removes at most one listing at a time, so that a long archive does not hold up other databases.
+func deleteArchive(ctx context.Context, objects registry.Objects, prefix string) error {
+	const page = 1000
+	keys, err := objects.List(ctx, prefix, page)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := objects.Delete(ctx, key); err != nil {
+			return err
+		}
+	}
+	if len(keys) == page {
+		return progressing("DeletingData", "archived WAL is being deleted")
+	}
+	return nil
 }
 
 func purgeTimelines(ctx context.Context, s *storage, ownerID string, e registry.Database) error {

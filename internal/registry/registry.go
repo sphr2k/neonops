@@ -27,6 +27,8 @@ type Objects interface {
 	Put(ctx context.Context, key string, body []byte, ifMatch string) error
 	// List returns all keys below prefix, or at most max when max > 0.
 	List(ctx context.Context, prefix string, max int32) ([]string, error)
+	// Delete succeeds also if there is no such object.
+	Delete(ctx context.Context, key string) error
 }
 
 type DatabaseState string

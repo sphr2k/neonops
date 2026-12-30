@@ -87,7 +87,7 @@ func TestOwnership(t *testing.T) {
 	b.Set("pageserver/tenants/x", "data")
 	_, r = claim(t, first, b, create)
 	expect(r, "PrefixNotEmpty")
-	b.Delete("pageserver/tenants/x")
+	_ = b.Delete(t.Context(), "pageserver/tenants/x")
 	_, r = claim(t, first, b, recover("rebuild", 1))
 	expect(r, "RegistryMissing")
 
@@ -136,7 +136,7 @@ func TestOwnership(t *testing.T) {
 	_, r = claim(t, second, b, create)
 	expect(r, "read registry: timeout")
 	b.GetErr = nil
-	b.Delete("control/v1/state.json")
+	_ = b.Delete(t.Context(), "control/v1/state.json")
 	_, r = claim(t, second, b, create)
 	expect(r, "RegistryMissing")
 }

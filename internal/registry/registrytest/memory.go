@@ -70,9 +70,10 @@ func (b *Bucket) Set(key, body string) {
 	b.data[key], b.etag[key] = []byte(body), strconv.Itoa(b.rev)
 }
 
-func (b *Bucket) Delete(key string) {
+func (b *Bucket) Delete(_ context.Context, key string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.data, key)
 	delete(b.etag, key)
+	return nil
 }
