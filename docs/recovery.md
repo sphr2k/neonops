@@ -21,6 +21,7 @@ Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/
 | owner | Per database, the username all tables belong to. Another one is refused. |
 | since | Per database, when it first opened. A past state before that is refused, because the history of the instance does not contain it. |
 | suffix | Per database, what its name and those of its roles end with while it is closed |
+| unclosed | Set if the NeonDatabase was deleted while PostgreSQL could not be reached. The names of the database stay taken until the instance has closed it. |
 | claims | PVC UID per storage component in the current epoch |
 | tenantGenerations | Last reserved generation per tenant, including pending attachments |
 | activeOperation | Request ID, input digest, owner, phase, exact target identities and step receipts |

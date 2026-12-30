@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,7 +18,9 @@ func randomName(n int) string { return strings.ToLower(rand.Text())[:n] }
 // identities are allocated once before a registry update, which may run several times.
 type identities struct{ tenantID, timelineID, name, suffix string }
 
-func newIdentities() identities { return identities{randomID(), randomID(), randomName(5), randomName(4)} }
+func newIdentities() identities {
+	return identities{randomID(), randomID(), randomName(5), randomName(4)}
+}
 
 func isBranch(db *api.NeonDatabase) bool { return db.Spec.Source != nil && db.Spec.Source.Dumps == nil }
 
@@ -135,7 +138,7 @@ func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, sto
 		case e.Name == "" && !db.Spec.AdoptExisting:
 			return blocked("AdoptionRequired", "databaseID %q has retained data, set adoptExisting: true to reuse it", id)
 		case e.Name == "":
-			e.Name = db.Name
+			e.Name, e.Unclosed = db.Name, false
 		case e.Name != db.Name:
 			return blocked("DatabaseIDInUse", "databaseID %q is bound to NeonDatabase %q, choose another one", id, e.Name)
 		}
@@ -154,12 +157,12 @@ func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, sto
 }
 
 // nameTaken refuses names of another database in the instance. PostgreSQL shares roles between databases.
-// Retained databases are closed and do not use theirs.
+// Retained databases do not use theirs once they are closed.
 func nameTaken(s *registry.State, id, instance, name, owner string) error {
-	_, bound := s.Residents(instance)
-	for _, other := range bound {
+	all, bound := s.Residents(instance)
+	for _, other := range all {
 		switch d := s.Databases[other]; {
-		case other == id:
+		case other == id || !d.Unclosed && !slices.Contains(bound, other):
 		case d.PostgresName == name:
 			return blocked("NameConflict", "databaseID %q in instance %q already has a PostgreSQL database %q", other, instance, name)
 		case d.Owner == owner:

@@ -157,15 +157,43 @@ func (r *InstanceReconciler) run(ctx context.Context, ni *api.NeonInstance, cl *
 		return err
 	}
 	pod, err := r.ensureCompute(ctx, ni, cl, st.Epoch, i, s.keys.TenantToken(i.TenantID))
-	if err != nil || pod.Labels[labelServing] == "true" {
+	if err != nil {
 		return err
 	}
-	if err := r.tidy(ctx, ni, pod, store); err != nil {
-		return err
+	if pod.Labels[labelServing] != "true" {
+		if err := r.tidy(ctx, ni, pod, store); err != nil {
+			return err
+		}
+		patch := client.MergeFrom(pod.DeepCopy())
+		pod.Labels[labelServing] = "true"
+		if err := r.Patch(ctx, pod, patch); err != nil {
+			return err
+		}
 	}
-	patch := client.MergeFrom(pod.DeepCopy())
-	pod.Labels[labelServing] = "true"
-	return r.Patch(ctx, pod, patch)
+	return r.closeReleased(ctx, ni.Name, pod, store, st)
+}
+
+// closeReleased closes the databases whose NeonDatabase was deleted while the compute could not be reached.
+func (r *InstanceReconciler) closeReleased(ctx context.Context, name string, pod *corev1.Pod, store *registry.Store, st *registry.State) error {
+	all, _ := st.Residents(name)
+	for _, id := range all {
+		e := st.Databases[id]
+		if !e.Unclosed {
+			continue
+		}
+		pg, err := connectAdmin(ctx, r.Client, pod, "postgres")
+		if err == nil {
+			err = pg.closeDatabase(ctx, e)
+			pg.close()
+		}
+		if err != nil {
+			return progressing("ClosingDatabase", "databaseID %q: %v", id, err)
+		}
+		if err := updateDatabase(ctx, store, st.OwnerID, id, func(e *registry.Database) { e.Unclosed = false }); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // register records an instance of the administrator and who owns the object.

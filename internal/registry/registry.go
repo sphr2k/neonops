@@ -87,6 +87,8 @@ type Database struct {
 	Importing bool `json:"importing,omitempty"`
 	// Since is when the database first opened. The history of its instance does not contain it before.
 	Since string `json:"since,omitempty"`
+	// Unclosed means that the database lost its NeonDatabase but may still be open. Until it is closed its names are taken.
+	Unclosed bool `json:"unclosed,omitempty"`
 	// Suffix is appended to the names of the database and its roles while it is closed.
 	Suffix string `json:"suffix"`
 }

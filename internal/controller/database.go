@@ -145,7 +145,8 @@ func (r *DatabaseReconciler) release(ctx context.Context, db *api.NeonDatabase, 
 	if err != nil && purge {
 		return err
 	}
-	if err == nil { // Otherwise the database is closed before the instance serves again.
+	unclosed := err != nil // The instance closes the database as soon as it can.
+	if err == nil {
 		pg, err := connectAdmin(ctx, r.Client, pod, "postgres")
 		if err != nil {
 			return progressing("ClosingDatabase", "%v", err)
@@ -167,7 +168,7 @@ func (r *DatabaseReconciler) release(ctx context.Context, db *api.NeonDatabase, 
 		}
 		// Unbinding the name makes a later reuse an explicit decision.
 		e := s.Databases[id]
-		e.Name = ""
+		e.Name, e.Unclosed = "", unclosed
 		s.Databases[id] = e
 		return nil
 	})
@@ -308,9 +309,10 @@ func (r *DatabaseReconciler) ensureService(ctx context.Context, db *api.NeonData
 
 func updateDatabase(ctx context.Context, store *registry.Store, ownerID, id string, change func(*registry.Database)) error {
 	_, err := store.Update(ctx, ownerID, func(s *registry.State) error {
-		e := s.Databases[id]
-		change(&e)
-		s.Databases[id] = e
+		if e, ok := s.Databases[id]; ok {
+			change(&e)
+			s.Databases[id] = e
+		}
 		return nil
 	})
 	return err
