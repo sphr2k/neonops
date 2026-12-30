@@ -127,7 +127,8 @@ func (r *DatabaseReconciler) release(ctx context.Context, db *api.NeonDatabase, 
 	if !ok || e.Name != db.Name {
 		return nil // Never bound, or already gone.
 	}
-	purge := db.Spec.DeletionPolicy == api.DeletionDelete || e.State == registry.Deleting
+	// What never became ready holds nothing to retain, but would keep its names and its source forever.
+	purge := db.Spec.DeletionPolicy == api.DeletionDelete || e.State != registry.Created
 	if purge {
 		var err error
 		if st, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error { return markDatabaseDeleting(s, id) }); err != nil {

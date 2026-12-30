@@ -86,3 +86,21 @@ func TestStopFreesNames(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// A database that never became ready is removed, so that it can be created again with another source.
+func TestReleaseReserved(t *testing.T) {
+	ctx := context.Background()
+	store := &registry.Store{Objects: registrytest.New(), ClusterID: "c"}
+	if err := store.Create(ctx, state()); err != nil {
+		t.Fatal(err)
+	}
+	db := &api.NeonDatabase{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "reserved"}, Spec: api.NeonDatabaseSpec{DatabaseID: "reserved", DeletionPolicy: api.DeletionRetain}}
+	cl := cluster(api.Bootstrap{Mode: api.BootstrapCreate, RequestID: "r"})
+	if err := (&DatabaseReconciler{Client: kube(t)}).release(ctx, db, cl, store, state()); err == nil {
+		t.Error("does not wait until PostgreSQL has removed it")
+	}
+	st, _, err := store.Load(ctx)
+	if err != nil || st.Databases["reserved"].State != registry.Deleting || st.Databases["main"].State != registry.Created {
+		t.Errorf("%v: %+v", err, st.Databases)
+	}
+}

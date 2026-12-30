@@ -289,7 +289,7 @@ try:
     past, copy = database("past", source={"databaseID": "inventory", "time": then}, users=[READER | {"passwordSecretRef": "writer"}]), database("copy", source={"databaseID": "inventory"}, deletionPolicy="Delete")
     apply(past, copy, database("future", authSecretRef="past-auth", source={"databaseID": "inventory", "time": "2099-01-01T00:00:00Z"}))
     for d in ("past", "copy"): wait(d, lambda: ready("neondatabase", d))
-    log(f"  both ready after {time.time() - s:.0f}s"); reason("neondatabase", "future", "TimeInFuture"); k("delete", "neondatabase", "future", "--timeout=60s")
+    log(f"  both ready after {time.time() - s:.0f}s"); reason("neondatabase", "future", "TimeInFuture"); k("delete", "neondatabase", "future", "--timeout=120s")
     assert markers_of("past") == ["inventory-1", "kept"] and markers_of("copy") == ["inventory-1", "mistake"]
     assert k("get", "secret", "past-connection", "-o", "go-template={{.data.dbname | base64decode}}") == "inventory"
     login("inventory", "reader", "reader-2"); login("past", "reader", "writer-1")
