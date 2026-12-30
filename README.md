@@ -28,7 +28,7 @@ NeonOps serves one administrator on one cluster with one S3 provider and one Pos
 
 Local persistent volumes serve normal restarts. Object storage holds Neon data and a separate operator registry. After loss of all local volumes, an administrator fences the old installation and authorizes recovery against the same registry. The operator rebuilds the database up to a verified remote recovery point. Recent acknowledged transactions can be lost.
 
-The first release targets one pageserver, one safekeeper and one writable compute per active timeline. It accepts downtime. A separate PostgreSQL database for control metadata is unnecessary in this design.
+NeonOps runs one pageserver, one safekeeper and one writable compute per active timeline. It accepts downtime. A separate PostgreSQL database for control metadata is unnecessary in this design.
 
 ## Design documents
 
