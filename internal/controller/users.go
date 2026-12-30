@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,15 +20,20 @@ import (
 	"github.com/sphr2k/neonops/internal/neon"
 )
 
-// userGroups are the roles that hold the privileges. Their members are the managed users.
-var userGroups = map[api.Access]struct{ role, tables, sequences string }{
-	api.AccessReadOnly:  {"neonops_readonly", "select", "select"},
-	api.AccessReadWrite: {"neonops_readwrite", "select, insert, update, delete", "select, usage"},
+type group struct{ role, tables, sequences string }
+
+// userGroups are the roles that hold the privileges on one database. Their members are the managed users.
+func userGroups(database string) map[api.Access]group {
+	return map[api.Access]group{
+		api.AccessReadOnly:  {"neonops_readonly_" + database, "select", "select"},
+		api.AccessReadWrite: {"neonops_readwrite_" + database, "select, insert, update, delete", "select, usage"},
+	}
 }
 
-// createGroup takes a role and its privileges on tables and sequences. The default
+// createGroup takes a role, its privileges on tables and sequences, and the database. The default
 // privileges cover what the owner creates later.
 const createGroup = `create role %[1]s nologin;
+grant connect, temporary on database %[4]s to %[1]s;
 do $$
 declare s name;
 begin
@@ -55,42 +59,18 @@ drop role %[1]s`
 
 // listRoles returns the groups of every role. The owner is a member of what it created.
 const listRoles = `select r.rolname::text, array(select distinct g.rolname::text from pg_auth_members m join pg_roles g on g.oid = m.roleid
-	where m.member = r.oid and r.rolname <> current_user and g.rolname in ('neonops_readonly', 'neonops_readwrite'))
+	where m.member = r.oid and r.rolname <> current_user and g.rolname = any($1))
 from pg_roles r`
-
-func identifier(name string) string { return pgx.Identifier{name}.Sanitize() }
-
-func literal(s string) string {
-	return "E'" + strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(s) + "'"
-}
 
 func userSecretName(db *api.NeonDatabase, user string) string { return connectionName(db) + "-" + user }
 
 // users is one session of the owner. PostgreSQL is the only record of which users exist.
 type users struct {
-	endpoint
-	conn  *pgx.Conn
-	roles map[string][]string
+	server
+	groups map[api.Access]group
+	roles  map[string][]string
 	// salt makes the verifiers of a database deterministic.
 	salt string
-}
-
-// exec runs all statements in one transaction.
-func (u *users) exec(ctx context.Context, sql string) error {
-	if _, err := u.conn.Exec(ctx, sql); err != nil {
-		return u.failed(err)
-	}
-	return nil
-}
-
-func (u *users) login(ctx context.Context, name, password string) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	conn, err := u.connect(ctx, name, password)
-	if err == nil {
-		_ = conn.Close(ctx)
-	}
-	return err
 }
 
 // ensureUsers makes the managed users match the declared ones. It returns an error only if the
@@ -98,17 +78,17 @@ func (u *users) login(ctx context.Context, name, password string) error {
 func (r *DatabaseReconciler) ensureUsers(ctx context.Context, db *api.NeonDatabase, at endpoint, owner, password string, serving bool) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	u := &users{endpoint: at, roles: map[string][]string{}, salt: db.Status.TimelineID}
+	u := &users{server: server{endpoint: at}, groups: userGroups(at.database), roles: map[string][]string{}, salt: db.Status.TimelineID}
 	var err error
 	if u.conn, err = at.connect(ctx, owner, password); err != nil {
 		return progressing("CheckingUsers", "%v", at.failed(err))
 	}
-	defer func() { _ = u.conn.Close(context.Background()) }()
+	defer u.close()
 	// Somebody's lock must not hold up the other users.
 	if err := u.exec(ctx, "set statement_timeout = '10s'"); err != nil {
 		return progressing("CheckingUsers", "%v", err)
 	}
-	rows, _ := u.conn.Query(ctx, listRoles)
+	rows, _ := u.conn.Query(ctx, listRoles, []string{u.groups[api.AccessReadOnly].role, u.groups[api.AccessReadWrite].role})
 	var name string
 	var groups []string
 	if _, err := pgx.ForEachRow(rows, []any{&name, &groups}, func() error { u.roles[name] = slices.Clone(groups); return nil }); err != nil {
@@ -181,14 +161,14 @@ func (r *DatabaseReconciler) ensureUsers(ctx context.Context, db *api.NeonDataba
 func (u *users) ensureRole(ctx context.Context, d api.User, password string, serving bool) error {
 	groups, exists := u.roles[d.Name]
 	if exists && len(groups) == 0 {
-		return blocked("UserConflict", "another role has this name, choose a different one")
+		return blocked("UserConflict", "another role in the instance has this name, choose a different one")
 	}
 	failed := func(err error) error { return failing("UserFailed", "%v", err) }
-	for _, g := range userGroups {
+	for _, g := range u.groups {
 		if _, ok := u.roles[g.role]; ok {
 			continue
 		}
-		if err := u.exec(ctx, fmt.Sprintf(createGroup, g.role, g.tables, g.sequences)); err != nil {
+		if err := u.exec(ctx, fmt.Sprintf(createGroup, identifier(g.role), g.tables, g.sequences, identifier(u.database))); err != nil {
 			return failed(err)
 		}
 		u.roles[g.role] = nil
@@ -197,22 +177,21 @@ func (u *users) ensureRole(ctx context.Context, d api.User, password string, ser
 	if err != nil {
 		return failed(err)
 	}
-	role, group := identifier(d.Name), userGroups[d.Access].role
+	role, group := identifier(d.Name), u.groups[d.Access].role
 	if !exists {
-		if err := u.exec(ctx, fmt.Sprintf("create role %s login password %s in role %s", role, literal(verifier), group)); err != nil {
+		if err := u.exec(ctx, fmt.Sprintf("create role %s login password %s in role %s", role, literal(verifier), identifier(group))); err != nil {
 			return failed(err)
 		}
 		return nil
 	}
 	if !slices.Equal(groups, []string{group}) {
-		if err := u.exec(ctx, fmt.Sprintf("revoke neonops_readonly, neonops_readwrite from %s; grant %s to %[1]s", role, group)); err != nil {
+		if err := u.exec(ctx, fmt.Sprintf("revoke %s, %s from %s; grant %s to %[3]s", identifier(u.groups[api.AccessReadOnly].role), identifier(u.groups[api.AccessReadWrite].role), role, identifier(group))); err != nil {
 			return failed(err)
 		}
 	}
 	err = u.login(ctx, d.Name, password)
-	refused := (*pgconn.PgError)(nil)
 	// Before the Service opens the password must be certain, whatever went wrong with the login.
-	if err != nil && (!serving || errors.As(err, &refused) && strings.HasPrefix(refused.Code, "28")) {
+	if err != nil && (!serving || strings.HasPrefix(sqlState(err), "28")) {
 		if err := u.exec(ctx, fmt.Sprintf("alter role %s login password %s", role, literal(verifier))); err != nil {
 			return failed(err)
 		}

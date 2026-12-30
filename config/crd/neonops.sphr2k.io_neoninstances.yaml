@@ -1,0 +1,220 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: neoninstances.neonops.sphr2k.io
+spec:
+  group: neonops.sphr2k.io
+  names:
+    kind: NeonInstance
+    listKind: NeonInstanceList
+    plural: neoninstances
+    singular: neoninstance
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.clusterRef
+      name: Cluster
+      type: string
+    - jsonPath: .spec.postgresVersion
+      name: PostgreSQL
+      type: integer
+    - jsonPath: .spec.provisioning
+      name: Provisioning
+      type: string
+    - jsonPath: .spec.memory.limit
+      name: Memory
+      type: string
+    - jsonPath: .status.phase
+      name: Status
+      type: string
+    - jsonPath: .status.databases
+      name: Databases
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    - jsonPath: .status.message
+      name: Message
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: NeonInstance is one PostgreSQL server with one timeline. It holds
+          one or more databases.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              clusterRef:
+                minLength: 1
+                type: string
+              memory:
+                default: {}
+                description: InstanceMemory is what one PostgreSQL Pod gets.
+                properties:
+                  limit:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 512Mi
+                    description: Limit also sets shared_buffers, to a quarter of it
+                      but at least 128MB.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  request:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 128Mi
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
+                x-kubernetes-validations:
+                - message: request must not exceed limit
+                  rule: quantity(string(self.request)).compareTo(quantity(string(self.limit)))
+                    <= 0
+              postgresVersion:
+                description: PostgresVersion is the major version. A database moves
+                  to another instance for an upgrade.
+                enum:
+                - 18
+                - 19
+                type: integer
+              provisioning:
+                default: Manual
+                description: |-
+                  Provisioning says who owns this object. NeonOps creates Auto instances, sets their memory and removes them
+                  after their last database. Set Manual to take one over: NeonOps then never changes the spec or removes it.
+                enum:
+                - Auto
+                - Manual
+                type: string
+            required:
+            - clusterRef
+            - postgresVersion
+            type: object
+            x-kubernetes-validations:
+            - message: clusterRef and postgresVersion are immutable
+              rule: self.clusterRef == oldSelf.clusterRef && self.postgresVersion
+                == oldSelf.postgresVersion
+          status:
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              databases:
+                description: Databases are the databaseIDs with a NeonDatabase in
+                  this instance.
+                items:
+                  type: string
+                type: array
+              message:
+                description: Message explains the phase. It is empty while everything
+                  is in order.
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: Phase sums up the status for people. Everything else
+                  reads conditions.
+                enum:
+                - Deleting
+                - RecoveryRequired
+                - Blocked
+                - Failing
+                - Waiting
+                - Progressing
+                - Degraded
+                - Ready
+                type: string
+              tenantID:
+                type: string
+              timelineID:
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: name must be a DNS label of at most 52 characters
+          rule: self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([a-z0-9-]*[a-z0-9])?$')
+    served: true
+    storage: true
+    subresources:
+      status: {}

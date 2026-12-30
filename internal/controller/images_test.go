@@ -21,8 +21,13 @@ import (
 	"github.com/sphr2k/neonops/internal/registry/registrytest"
 )
 
-// Data of a major without an image blocks the cluster before any Pod or CronJob is touched.
-func TestUnsupportedMajor(t *testing.T) {
+// Data of a major without an image, or a registry of another version, blocks the cluster before any Pod or CronJob is touched.
+func TestUnsupported(t *testing.T) {
+	t.Run("major", func(t *testing.T) { testUnsupported(t, false, `"old" holds PostgreSQL 16 data`) })
+	t.Run("registry", func(t *testing.T) { testUnsupported(t, true, "it has 1 and needs 2") })
+}
+
+func testUnsupported(t *testing.T, oldSchema bool, message string) {
 	ctx := context.Background()
 	cl := cluster(api.Bootstrap{Mode: api.BootstrapCreate, RequestID: "r"})
 	cl.Spec.Storage = api.S3Location{CredentialsSecretRef: "s3"}
@@ -42,10 +47,13 @@ func TestUnsupportedMajor(t *testing.T) {
 		&corev1.Pod{ObjectMeta: meta("home-pageserver")}, &corev1.Pod{ObjectMeta: meta("old-compute")}).Build()
 	bucket := registrytest.New()
 	st := registry.NewState("home-01", "me", "r")
-	st.Databases["new"] = registry.Database{Name: "new", PostgresVersion: 19, State: registry.Created}
-	st.Databases["old"] = registry.Database{Name: "old", TenantID: "t", TimelineID: "l", PostgresVersion: 16, State: registry.Created}
+	st.Instances["new"] = registry.Instance{PostgresVersion: 19, State: registry.Created}
+	st.Instances["old"] = registry.Instance{TenantID: "t", TimelineID: "l", PostgresVersion: 16, State: registry.Created}
 	if err := (&registry.Store{Objects: bucket, ClusterID: "home-01"}).Create(ctx, st); err != nil {
 		t.Fatal(err)
+	}
+	if oldSchema {
+		bucket.Set("control/v1/state.json", `{"schemaVersion":1,"databases":{"old":{"tenantID":"t"}}}`)
 	}
 	versions := func() map[string]string {
 		out := map[string]string{}
@@ -89,7 +97,7 @@ func TestUnsupportedMajor(t *testing.T) {
 		api.Phase
 		message string
 	}{{cl.Status.Phase, cl.Status.Message}, {db.Status.Phase, db.Status.Message}} {
-		if got.Phase != api.PhaseBlocked || !strings.Contains(got.message, `"old" holds PostgreSQL 16 data`) {
+		if got.Phase != api.PhaseBlocked || !strings.Contains(got.message, message) {
 			t.Errorf("%+v", got)
 		}
 	}

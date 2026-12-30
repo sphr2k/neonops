@@ -104,15 +104,22 @@ func Scram(username, password, saltSeed string) (string, error) {
 	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", iterations, b64(salt), b64(stored[:]), b64(mac("Server Key"))), nil
 }
 
+// Admin is the only role in the compute configuration. compute_ctl gives such a role CREATEDB, CREATEROLE and,
+// through neon_superuser, access to all data, so no application gets one.
+const Admin = "neonops_admin"
+
 type Compute struct {
-	Name, TenantID, TimelineID, Database, Username, Password string
-	PageserverHost, SafekeeperHost                           string
+	Name, TenantID, TimelineID, AdminPassword string
+	PageserverHost, SafekeeperHost            string
 	// StorageToken grants access to the tenant on the pageserver and the safekeeper.
 	StorageToken string
+	// MemoryLimit of the container in bytes.
+	MemoryLimit int64
 }
 
+// Config names no databases: they change without a restart, through SQL.
 func (c Compute) Config() ([]byte, error) {
-	verifier, err := Scram(c.Username, c.Password, c.TimelineID)
+	verifier, err := Scram(Admin, c.AdminPassword, c.TimelineID)
 	if err != nil {
 		return nil, err
 	}
@@ -129,8 +136,10 @@ func (c Compute) Config() ([]byte, error) {
 		{"listen_addresses", "0.0.0.0", "string"},
 		{"unix_socket_directories", "", "string"},
 		{"password_encryption", "scram-sha-256", "enum"},
-		{"shared_buffers", "128MB", "string"},
+		{"shared_buffers", fmt.Sprintf("%dMB", max(c.MemoryLimit/4/(1<<20), 128)), "string"},
 		{"max_connections", "100", "integer"},
+		// Whoever creates a role may use its privileges, for example to dump its tables.
+		{"createrole_self_grant", "set, inherit", "string"},
 		{"synchronous_standby_names", "walproposer", "string"},
 		{"shared_preload_libraries", "neon", "string"},
 		// Slow writers down when the pageserver falls behind.
@@ -146,8 +155,8 @@ func (c Compute) Config() ([]byte, error) {
 			"suspend_timeout_seconds": -1, "delta_operations": []any{}, "storage_auth_token": c.StorageToken,
 			"cluster": map[string]any{
 				"cluster_id": c.Name, "name": c.Name, "state": "restarted", "settings": settings,
-				"roles":     []any{map[string]any{"name": c.Username, "encrypted_password": verifier, "options": nil}},
-				"databases": []any{map[string]any{"name": c.Database, "owner": c.Username}},
+				"roles":     []any{map[string]any{"name": Admin, "encrypted_password": verifier, "options": nil}},
+				"databases": []any{},
 			},
 		},
 		"compute_ctl_config": map[string]any{"jwks": map[string]any{"keys": []any{}}},

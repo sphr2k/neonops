@@ -8,6 +8,8 @@ import (
 // Condition types. True is always good.
 const (
 	Ready = "Ready"
+	// MemorySufficient belongs to a NeonInstance and to the databases in it.
+	MemorySufficient = "MemorySufficient"
 	// Available, DataIntact, UsersReady, LastBackupSucceeded and ContinuousArchiving belong to a NeonDatabase.
 	Available           = "Available"
 	DataIntact          = "DataIntact"
@@ -96,6 +98,26 @@ type Bootstrap struct {
 	PreviousOwnerFenced bool `json:"previousOwnerFenced,omitempty"`
 }
 
+// InstanceMemory is what one PostgreSQL Pod gets.
+// +kubebuilder:validation:XValidation:rule="quantity(string(self.request)).compareTo(quantity(string(self.limit))) <= 0",message="request must not exceed limit"
+type InstanceMemory struct {
+	// +kubebuilder:default="128Mi"
+	Request resource.Quantity `json:"request,omitempty"`
+	// Limit also sets shared_buffers, to a quarter of it but at least 128MB.
+	// +kubebuilder:default="512Mi"
+	Limit resource.Quantity `json:"limit,omitempty"`
+}
+
+// SharedInstances configures the instances that NeonOps creates for databases that ask for nothing but a version.
+type SharedInstances struct {
+	// +kubebuilder:default={}
+	Memory InstanceMemory `json:"memory,omitempty"`
+	// ConnectionLimit applies to every database in an instance that is not its own.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=20
+	ConnectionLimit int32 `json:"connectionLimit,omitempty"`
+}
+
 // +kubebuilder:validation:XValidation:rule="self.clusterID == oldSelf.clusterID",message="clusterID is immutable"
 // +kubebuilder:validation:XValidation:rule="self.storage.endpoint == oldSelf.storage.endpoint && self.storage.bucket == oldSelf.storage.bucket && self.storage.region == oldSelf.storage.region && self.storage.prefix == oldSelf.storage.prefix",message="storage location is immutable"
 type NeonClusterSpec struct {
@@ -104,6 +126,8 @@ type NeonClusterSpec struct {
 	Storage   S3Location `json:"storage"`
 	Volumes   Volumes    `json:"volumes"`
 	Bootstrap Bootstrap  `json:"bootstrap"`
+	// +kubebuilder:default={}
+	SharedInstances SharedInstances `json:"sharedInstances,omitempty"`
 }
 
 // Component is one storage process.
@@ -151,6 +175,69 @@ type NeonClusterList struct {
 	Items           []NeonCluster `json:"items"`
 }
 
+type Provisioning string
+
+const (
+	ProvisioningAuto   Provisioning = "Auto"
+	ProvisioningManual Provisioning = "Manual"
+)
+
+// +kubebuilder:validation:XValidation:rule="self.clusterRef == oldSelf.clusterRef && self.postgresVersion == oldSelf.postgresVersion",message="clusterRef and postgresVersion are immutable"
+type NeonInstanceSpec struct {
+	// +kubebuilder:validation:MinLength=1
+	ClusterRef string `json:"clusterRef"`
+	// PostgresVersion is the major version. A database moves to another instance for an upgrade.
+	// +kubebuilder:validation:Enum=18;19
+	PostgresVersion int `json:"postgresVersion"`
+	// Provisioning says who owns this object. NeonOps creates Auto instances, sets their memory and removes them
+	// after their last database. Set Manual to take one over: NeonOps then never changes the spec or removes it.
+	// +kubebuilder:validation:Enum=Auto;Manual
+	// +kubebuilder:default=Manual
+	Provisioning Provisioning `json:"provisioning,omitempty"`
+	// +kubebuilder:default={}
+	Memory InstanceMemory `json:"memory,omitempty"`
+}
+
+type NeonInstanceStatus struct {
+	Phase Phase `json:"phase,omitempty"`
+	// Message explains the phase. It is empty while everything is in order.
+	Message            string `json:"message,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+	TenantID           string `json:"tenantID,omitempty"`
+	TimelineID         string `json:"timelineID,omitempty"`
+	// Databases are the databaseIDs with a NeonDatabase in this instance.
+	Databases []string `json:"databases,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// NeonInstance is one PostgreSQL server with one timeline. It holds one or more databases.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=`.spec.clusterRef`
+// +kubebuilder:printcolumn:name="PostgreSQL",type=integer,JSONPath=`.spec.postgresVersion`
+// +kubebuilder:printcolumn:name="Provisioning",type=string,JSONPath=`.spec.provisioning`
+// +kubebuilder:printcolumn:name="Memory",type=string,JSONPath=`.spec.memory.limit`
+// +kubebuilder:printcolumn:name="Status",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Databases",type=string,JSONPath=`.status.databases`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([a-z0-9-]*[a-z0-9])?$')",message="name must be a DNS label of at most 52 characters"
+type NeonInstance struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              NeonInstanceSpec   `json:"spec"`
+	Status            NeonInstanceStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+type NeonInstanceList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []NeonInstance `json:"items"`
+}
+
 // Backup schedules logical dumps. Use a location outside the cluster prefix.
 type Backup struct {
 	// Schedule is a cron expression in UTC.
@@ -180,7 +267,7 @@ const (
 
 // User is an additional login that only works with data.
 type User struct {
-	// Name is the PostgreSQL role.
+	// Name is the PostgreSQL role. It must be unique in the instance.
 	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]*[a-z0-9])?$`
 	// +kubebuilder:validation:MaxLength=40
 	// +kubebuilder:validation:XValidation:rule="!(self in ['postgres','public','none'])",message="reserved user name"
@@ -202,17 +289,25 @@ const (
 // +kubebuilder:validation:XValidation:rule="has(self.source) == has(oldSelf.source) && (!has(self.source) || self.source == oldSelf.source)",message="source is immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.source) || has(self.source.dumps) || self.source.databaseID != self.databaseID",message="a database cannot be a branch of itself"
 // +kubebuilder:validation:XValidation:rule="self.clusterRef == oldSelf.clusterRef && self.databaseID == oldSelf.databaseID && self.postgresVersion == oldSelf.postgresVersion",message="clusterRef, databaseID and postgresVersion are immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.memory) == has(oldSelf.memory) && has(self.instanceRef) == has(oldSelf.instanceRef) && (!has(self.instanceRef) || self.instanceRef == oldSelf.instanceRef)",message="a database cannot move to another instance: instanceRef is immutable, and memory can be changed but not added or removed"
+// +kubebuilder:validation:XValidation:rule="!has(self.instanceRef) || !has(self.memory)",message="set either memory or instanceRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.instanceRef) || !has(self.source) || has(self.source.dumps)",message="a branch or a past state gets an instance of its own, remove instanceRef"
 type NeonDatabaseSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	ClusterRef string `json:"clusterRef"`
 	// DatabaseID is the stable identity in the registry and the PostgreSQL database name. A branch keeps the PostgreSQL name of its source.
-	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$`
 	// +kubebuilder:validation:XValidation:rule="!(self in ['postgres','template0','template1'])",message="reserved database name"
 	DatabaseID string `json:"databaseID"`
 	// PostgresVersion is the major version. Use 19 for new databases.
 	// +kubebuilder:validation:Enum=18;19
 	PostgresVersion int `json:"postgresVersion"`
-	// AuthSecretRef names a Secret with username and password of the owner. The username cannot change.
+	// Memory gives the database an instance of its own with this request and limit. Without it, it shares one.
+	Memory *resource.Quantity `json:"memory,omitempty"`
+	// InstanceRef puts the database into this NeonInstance.
+	// +kubebuilder:validation:MinLength=1
+	InstanceRef string `json:"instanceRef,omitempty"`
+	// AuthSecretRef names a Secret with username and password of the owner. The username cannot change and must be unique in the instance.
 	// +kubebuilder:validation:MinLength=1
 	AuthSecretRef string `json:"authSecretRef"`
 	// Users can read, or read and write, but not change tables. Each one gets a Secret <name>-connection-<user>.
@@ -265,11 +360,15 @@ type BackupStatus struct {
 type NeonDatabaseStatus struct {
 	Phase Phase `json:"phase,omitempty"`
 	// Message explains the phase. It is empty while everything is in order.
-	Message            string      `json:"message,omitempty"`
-	ObservedGeneration int64       `json:"observedGeneration,omitempty"`
-	TenantID           string      `json:"tenantID,omitempty"`
-	TimelineID         string      `json:"timelineID,omitempty"`
-	Connection         *Connection `json:"connection,omitempty"`
+	Message            string `json:"message,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+	// Instance is the NeonInstance that holds the database.
+	Instance string `json:"instance,omitempty"`
+	// PostgresVersion is the major version of that instance.
+	PostgresVersion int         `json:"postgresVersion,omitempty"`
+	TenantID        string      `json:"tenantID,omitempty"`
+	TimelineID      string      `json:"timelineID,omitempty"`
+	Connection      *Connection `json:"connection,omitempty"`
 	// +listType=map
 	// +listMapKey=name
 	Users    []UserStatus  `json:"users,omitempty"`
@@ -283,6 +382,7 @@ type NeonDatabaseStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=`.spec.clusterRef`
+// +kubebuilder:printcolumn:name="Instance",type=string,JSONPath=`.status.instance`
 // +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
 // +kubebuilder:printcolumn:name="Status",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Last Backup",type=date,JSONPath=`.status.backup.lastSuccessTime`

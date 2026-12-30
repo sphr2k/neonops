@@ -11,8 +11,7 @@ import (
 
 // ensureTenant makes the pageserver serve the tenant at the latest reserved generation.
 // The pageserver is a cache, so a tenant it does not know is attached from object storage.
-func ensureTenant(ctx context.Context, ps *neon.Pageserver, store *registry.Store, ownerID string, db registry.Database, conf neon.TenantConfig) error {
-	tenantID := db.TenantID
+func ensureTenant(ctx context.Context, ps *neon.Pageserver, store *registry.Store, ownerID, tenantID string, conf neon.TenantConfig) error {
 	t, err := ps.Tenant(ctx, tenantID)
 	if errors.Is(err, neon.ErrNotFound) {
 		st, _, err := store.Load(ctx)
@@ -20,9 +19,9 @@ func ensureTenant(ctx context.Context, ps *neon.Pageserver, store *registry.Stor
 			return err
 		}
 		// Branches share the tenant, so check all of them before attaching it.
-		for _, d := range st.Databases {
-			if d.TenantID == tenantID {
-				if err := verifyRemote(ctx, store.Objects, d); err != nil {
+		for name, i := range st.Instances {
+			if i.TenantID == tenantID {
+				if err := verifyRemote(ctx, store.Objects, name, i); err != nil {
 					return err
 				}
 			}
@@ -59,17 +58,17 @@ func ensureTenant(ctx context.Context, ps *neon.Pageserver, store *registry.Stor
 	return nil
 }
 
-// verifyRemote checks that everything a created database consists of is in object storage.
-func verifyRemote(ctx context.Context, objects registry.Objects, db registry.Database) error {
-	if db.State != registry.Created {
+// verifyRemote checks that everything a created instance consists of is in object storage.
+func verifyRemote(ctx context.Context, objects registry.Objects, name string, inst registry.Instance) error {
+	if inst.State != registry.Created {
 		return nil
 	}
-	for i, timeline := range append(slices.Clone(db.Ancestors), db.TimelineID) {
-		if err := neon.VerifyRemoteTimeline(ctx, objects, db.TenantID, timeline, i > 0 || db.Source != nil); err != nil {
+	for i, timeline := range append(slices.Clone(inst.Ancestors), inst.TimelineID) {
+		if err := neon.VerifyRemoteTimeline(ctx, objects, inst.TenantID, timeline, i > 0 || inst.Source != nil); err != nil {
 			if outage := (*registry.UnavailableError)(nil); errors.As(err, &outage) {
 				return err // It proves nothing about the data.
 			}
-			return needsRecovery("RemoteDataIncomplete", "NeonDatabase %q: %v", db.Name, err)
+			return needsRecovery("RemoteDataIncomplete", "instance %q: %v", name, err)
 		}
 	}
 	return nil

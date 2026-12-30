@@ -95,6 +95,9 @@ func run() error {
 	if err := (&controller.ClusterReconciler{Client: mgr.GetClient(), Config: cfg, Recorder: mgr.GetEventRecorder("neonops")}).SetupWithManager(mgr); err != nil {
 		return err
 	}
+	if err := (&controller.InstanceReconciler{Client: mgr.GetClient(), Config: cfg, Recorder: mgr.GetEventRecorder("neonops")}).SetupWithManager(mgr); err != nil {
+		return err
+	}
 	if err := (&controller.DatabaseReconciler{Client: mgr.GetClient(), Config: cfg, Recorder: mgr.GetEventRecorder("neonops")}).SetupWithManager(mgr); err != nil {
 		return err
 	}

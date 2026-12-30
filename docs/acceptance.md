@@ -4,7 +4,7 @@
 
 ## Release gate
 
-Use the real pinned images, with one database on each supported PostgreSQL major, a Kubernetes cluster with dynamic provisioning and an independent S3 endpoint. Test against the one provider in use. Record image digests, Kubernetes and CSI versions, backend, request IDs, timings, SQL evidence and LSNs. Redact credentials.
+Use the real pinned images, with one instance on each supported PostgreSQL major, a Kubernetes cluster with dynamic provisioning and an independent S3 endpoint. Test against the one provider in use. Record image digests, Kubernetes and CSI versions, backend, request IDs, timings, SQL evidence and LSNs. Redact credentials.
 
 | Scenario | Required observation |
 | --- | --- |
@@ -44,10 +44,13 @@ The implementation must behave this way because each case can destroy data. Thes
 | Storage access | Without a token the management APIs and the data ports refuse, `/metrics` answers. A Pod outside the cluster's components cannot reach the broker or the internal compute port. |
 | Branch | Contains every acknowledged commit. Parent and child diverge without affecting each other. |
 | Point in time | Contains the last commit before the requested time and none after it, also for a time before a branch or recovery. |
+| Shared instance | Two databases in one instance cannot reach each other. Adding, changing and deleting one does not restart it or touch the other. |
+| Placement | One database has an instance of its own, one is in an adopted instance. All keep their instance names after a total loss. |
+| Neighbours of a branch | They and their roles are gone from the branch before its Service opens. |
 | Users | ReadOnly and ReadWrite can do what the [specification](spec.md#users) says, also on later tables. Changes need no restart. A broken user leaves the database `Ready`. |
 | Users of a branch | The logins of the source are refused unless the branch declares them. |
-| Owner | A new password works after a restart. Another username is blocked. |
+| Owner | A new password works without a restart. Another username is blocked. |
 | Failed dump | `LastBackupSucceeded` is False and the phase `Degraded`. The database stays `Ready`. |
 | Dump | Contents equal the source at the time of the dump, also in a newer PostgreSQL major. The Service opens only after the import. |
-| Deletion | `Delete` waits for dependent branches, then removes the remote objects of that database only. |
+| Deletion | `Delete` waits for dependent branches, then removes the database, and with the last one the remote objects of its instance only. |
 | Total loss | Branches survive the recovery drill with their own history. |

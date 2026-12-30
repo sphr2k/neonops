@@ -14,10 +14,13 @@ Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/
 | --- | --- |
 | schemaVersion, revision, clusterID | Reject unknown schema, identity mismatch or revision regression |
 | ownerID, epoch | A takeover binds a fresh installation and strictly increases the epoch |
-| databases | Stable name and ID map to tenant, timeline, major version and lifecycle state |
-| ancestors | Per database, the timelines earlier recoveries branched from |
-| source | Per branched database, the exact timeline and LSN it starts from, recorded before creation. Blocks deletion of that timeline. |
+| instances | Name maps to tenant, timeline, major version, provisioning, purpose (shared or for one database) and lifecycle state |
+| databases | Stable name and ID map to the instance, the name inside PostgreSQL and lifecycle state |
+| ancestors | Per instance, the timelines earlier recoveries branched from |
+| source | Per branched instance, the exact timeline and LSN it starts from, recorded before creation. Blocks deletion of that timeline. |
 | owner | Per database, the username all tables belong to. Another one is refused. |
+| since | Per database, when it first opened. A past state before that is refused, because the history of the instance does not contain it. |
+| suffix | Per database, what its name and those of its roles end with while it is closed |
 | claims | PVC UID per storage component in the current epoch |
 | tenantGenerations | Last reserved generation per tenant, including pending attachments |
 | activeOperation | Request ID, input digest, owner, phase, exact target identities and step receipts |
@@ -62,9 +65,9 @@ The first operator version with this behavior restarts every storage and compute
 1. Withdraw SQL routing. Independently fence old compute, storage processes and the prior controller. For a destroyed host verify termination. For a partitioned host isolate power or access to clients and storage, including prior credentials. If exclusion cannot be established, stop. A Lease, Pod deletion, higher generation or successful CAS alone is insufficient.
 2. Validate cluster identity, request, prior epoch and registry schema. Reserve the takeover by CAS. Preserve pending intents and their source, candidate and rollback mappings. Resume a matching takeover without allocating a second epoch.
 3. Inspect **all** required remote timelines before attaching any missing tenant. Check index identity, referenced layers and recovery bounds. Use fresh claims for replacement storage. Preserve surviving claims for diagnosis. Start broker and storage components in the tested bootstrap order with application traffic disabled.
-4. For each absent tenant durably reserve a generation greater than every known prior reservation. Reject unexpected existing generations. Apply the recorded generation to the pageserver and wait through Attaching and Activating. Verify Active, actual generation and all expected timelines. After a lost response inspect first and reuse the same reservation. Then branch every database: reserve a new timeline ID, create it from the last record of the old timeline and make it the database's timeline when the request is confirmed. The old timeline cannot be written again. After a crash under load its remote end lies inside the WAL stream, the previous record is unknown and PostgreSQL refuses to start in read-write mode. A branch may start there, and its own ID keeps new WAL apart from the archived WAL of the lost safekeeper.
-5. Confirm the request durably once every database has an active branch. On interruption resume from evidence. Never create an empty root to satisfy a missing timeline.
-6. Rebuild compute configurations from the recorded mappings. Verify identity, application credentials and SQL on each compute, then open its Service. A failed verification keeps that endpoint closed and reports the failed step.
+4. For each absent tenant durably reserve a generation greater than every known prior reservation. Reject unexpected existing generations. Apply the recorded generation to the pageserver and wait through Attaching and Activating. Verify Active, actual generation and all expected timelines. After a lost response inspect first and reuse the same reservation. Then branch every instance: reserve a new timeline ID, create it from the last record of the old timeline and make it the instance's timeline when the request is confirmed. The old timeline cannot be written again. After a crash under load its remote end lies inside the WAL stream, the previous record is unknown and PostgreSQL refuses to start in read-write mode. A branch may start there, and its own ID keeps new WAL apart from the archived WAL of the lost safekeeper.
+5. Confirm the request durably once every instance has an active branch. On interruption resume from evidence. Never create an empty root to satisfy a missing timeline.
+6. Create the recorded `Auto` instances under their old names and wait for the `Manual` ones from Git. Rebuild compute configurations from the recorded mappings. In each instance verify the identity and close the retained databases. Then verify application credentials and SQL per database and open its Service. A failed verification keeps that endpoint closed and reports the failed step.
 
 ### Finite operations
 
@@ -76,14 +79,14 @@ SQL preparation and logical backups use network access. Only offline volume work
 
 Loss of the registry and all independent backups is outside automated recovery. Object storage replication alone does not protect against accidental deletion or corruption. Protect registry history and keep independent backups. Do not apply age-based deletion rules to live Neon layers.
 
-## Moving from PostgreSQL 16
+## Moving from an older registry
 
-Releases up to v0.6 ran PostgreSQL 16 on Neon build 8464. The storage image of Peat has no PostgreSQL 16, so its pageserver can read the prefix of such a cluster but cannot rebuild pages from WAL. The data moves through a dump into a new cluster with its own prefix:
+Releases up to v0.7 ran one PostgreSQL server per database and wrote another registry schema. It is not converted. The data moves through a dump into a new cluster with its own prefix:
 
 1. With the old release, schedule a [`backup`](spec.md#branches-point-in-time-recovery-and-dumps) outside the cluster prefix if there is none. Stop writes and wait for a dump that is newer.
-2. Update NeonOps. The old NeonCluster reports `UnsupportedPostgresVersion` and its databases keep running untouched.
-3. Create a second NeonCluster with a new name, `clusterID` and prefix. In it create a NeonDatabase with a new name, `postgresVersion` 18 or 19 and `source` set to the old `databaseID` and the `dumps` location. The PostgreSQL database gets the name of the new `databaseID`, which may be the old one because the registry is a new one.
+2. Update NeonOps. The old NeonCluster and its databases report `UnsupportedRegistry` and keep running untouched, also their scheduled dumps. Do not restart the old pageserver now, it could not attach its tenants.
+3. Create a second NeonCluster with a new name, `clusterID` and prefix. In it create a NeonDatabase with a new name, `postgresVersion` 18 or 19 and `source` set to the old `databaseID` and the `dumps` location. The PostgreSQL database gets the name of the new `databaseID`, which may be the old one because the registry is a new one. The username of the owner must be unique in the instance.
 4. Check the data and point the applications to the new connection Secret.
-5. Delete the old NeonDatabase with `deletionPolicy: Retain` and the old NeonCluster, then their claims and the old prefix by hand. `Delete` would wait forever, because it needs a working cluster.
+5. Delete the old NeonDatabase with `deletionPolicy: Retain` and the old NeonCluster, then their claims and the old prefix by hand. The old resources wait for a working cluster; remove their finalizer.
 
 Until step 5 the way back is the old release of NeonOps, which continues the old cluster as it was.

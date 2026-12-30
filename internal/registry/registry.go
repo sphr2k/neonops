@@ -11,13 +11,15 @@ import (
 	"slices"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 var (
 	ErrNotFound = errors.New("object not found")
 	ErrConflict = errors.New("conditional write conflicted")
 	// ErrNotOwner means another installation owns the cluster.
 	ErrNotOwner = errors.New("registry is owned by another installation")
+	// ErrSchema means that another version of NeonOps wrote the registry.
+	ErrSchema = errors.New("the registry has a schema that this version of NeonOps does not support")
 )
 
 // Objects is the part of S3 the operator needs. All keys are relative to the cluster prefix.
@@ -31,20 +33,21 @@ type Objects interface {
 	Delete(ctx context.Context, key string) error
 }
 
-type DatabaseState string
+// Lifecycle is where an instance or a database is in its life.
+type Lifecycle string
 
 const (
-	// Reserved: identities are allocated, the timeline may not exist yet.
-	Reserved DatabaseState = "Reserved"
-	// Created: the timeline existed. It must never be created again.
-	Created DatabaseState = "Created"
+	// Reserved: the names and identities are allocated, the timeline or database may not exist yet.
+	Reserved Lifecycle = "Reserved"
+	// Created: it existed. It must never be created again.
+	Created Lifecycle = "Created"
 	// Deleting: the data is being removed for good.
-	Deleting DatabaseState = "Deleting"
+	Deleting Lifecycle = "Deleting"
 )
 
-// Source is where a branch starts.
+// Source is where the timeline of a branch starts.
 type Source struct {
-	DatabaseID string `json:"databaseID"`
+	Instance string `json:"instance"`
 	// Time is empty for a branch of the latest state.
 	Time string `json:"time,omitempty"`
 	// TimelineID and LSN are the exact position. They are recorded before the branch is created.
@@ -52,51 +55,84 @@ type Source struct {
 	LSN        string `json:"lsn,omitempty"`
 }
 
-type Database struct {
-	// Name is the NeonDatabase bound to this identity. Empty once that resource was deleted.
-	Name       string `json:"name,omitempty"`
+// Instance is one PostgreSQL server. Its data may outlive its NeonInstance.
+type Instance struct {
 	TenantID   string `json:"tenantID"`
 	TimelineID string `json:"timelineID"`
-	// Ancestors are the earlier timelines of this database that recoveries continued, oldest first.
-	Ancestors       []string      `json:"ancestors,omitempty"`
-	PostgresVersion int           `json:"postgresVersion"`
-	State           DatabaseState `json:"state"`
-	// Source is set for branches.
+	// Ancestors are the earlier timelines of this instance that recoveries continued, oldest first.
+	Ancestors       []string  `json:"ancestors,omitempty"`
+	PostgresVersion int       `json:"postgresVersion"`
+	State           Lifecycle `json:"state"`
+	// Manual means that the administrator owns the NeonInstance.
+	Manual bool `json:"manual,omitempty"`
+	// Shared marks the instance for the databases that ask for nothing but its version.
+	Shared bool `json:"shared,omitempty"`
+	// DatabaseID is the database that this instance was created for alone.
+	DatabaseID string `json:"databaseID,omitempty"`
+	// Source is set for branches. Of the databases they inherit they keep only the registered ones.
 	Source *Source `json:"source,omitempty"`
-	// PostgresName is the name inside PostgreSQL if it is not the databaseID. Branches keep the name of their source.
-	PostgresName string `json:"postgresName,omitempty"`
-	// Owner is the PostgreSQL role that all tables belong to.
-	Owner string `json:"owner,omitempty"`
-	// Importing means that a dump still has to be imported.
-	Importing bool `json:"importing,omitempty"`
 }
 
-// Timelines returns every timeline that belongs to the database alone, newest first.
-func (d Database) Timelines() []string {
-	out := slices.Clone(d.Ancestors)
-	out = append(out, d.TimelineID)
+// Database is one database inside an instance.
+type Database struct {
+	// Name is the NeonDatabase bound to this identity. Empty once that resource was deleted. The database is then closed.
+	Name     string    `json:"name,omitempty"`
+	Instance string    `json:"instance"`
+	State    Lifecycle `json:"state"`
+	// PostgresName is the name inside PostgreSQL. Branches keep the name of their source.
+	PostgresName string `json:"postgresName"`
+	// Owner is the PostgreSQL role that all tables belong to.
+	Owner string `json:"owner"`
+	// Importing means that a dump still has to be imported.
+	Importing bool `json:"importing,omitempty"`
+	// Since is when the database first opened. The history of its instance does not contain it before.
+	Since string `json:"since,omitempty"`
+	// Suffix is appended to the names of the database and its roles while it is closed.
+	Suffix string `json:"suffix"`
+}
+
+// Timelines returns every timeline that belongs to the instance alone, newest first.
+func (i Instance) Timelines() []string {
+	out := slices.Clone(i.Ancestors)
+	out = append(out, i.TimelineID)
 	slices.Reverse(out)
 	return out
 }
 
-// Dependents returns the databases that start on a timeline of the given one, or are about to.
-func (s *State) Dependents(databaseID string) []string {
-	own := s.Databases[databaseID].Timelines()
+// Dependents returns the instances that start on a timeline of the given one, or are about to.
+func (s *State) Dependents(instance string) []string {
+	own := s.Instances[instance].Timelines()
 	var out []string
-	for id, db := range s.Databases {
-		if src := db.Source; id != databaseID && src != nil && (slices.Contains(own, src.TimelineID) || src.TimelineID == "" && src.DatabaseID == databaseID) {
-			out = append(out, id)
+	for name, i := range s.Instances {
+		if src := i.Source; name != instance && src != nil && (slices.Contains(own, src.TimelineID) || src.TimelineID == "" && src.Instance == instance) {
+			out = append(out, name)
 		}
 	}
 	slices.Sort(out)
 	return out
 }
 
+// Residents returns the databases with data in an instance, and which of them have a NeonDatabase.
+func (s *State) Residents(instance string) (all, bound []string) {
+	for id, d := range s.Databases {
+		if d.Instance != instance {
+			continue
+		}
+		all = append(all, id)
+		if d.Name != "" {
+			bound = append(bound, id)
+		}
+	}
+	slices.Sort(all)
+	slices.Sort(bound)
+	return all, bound
+}
+
 // Operation is a takeover in progress.
 type Operation struct {
 	RequestID string `json:"requestID"`
 	FromEpoch int64  `json:"fromEpoch"`
-	// Branches maps databaseID to the reserved timeline that continues the database.
+	// Branches maps an instance to the reserved timeline that continues it.
 	Branches map[string]string `json:"branches"`
 }
 
@@ -106,6 +142,7 @@ type State struct {
 	ClusterID         string              `json:"clusterID"`
 	OwnerID           string              `json:"ownerID"`
 	Epoch             int64               `json:"epoch"`
+	Instances         map[string]Instance `json:"instances"`
 	Databases         map[string]Database `json:"databases"`
 	TenantGenerations map[string]uint32   `json:"tenantGenerations"`
 	// Claims maps component to the UID of its PVC in the current epoch.
@@ -116,7 +153,7 @@ type State struct {
 
 func NewState(clusterID, ownerID, requestID string) *State {
 	return &State{SchemaVersion: schemaVersion, Revision: 1, ClusterID: clusterID, OwnerID: ownerID, Epoch: 1,
-		Databases: map[string]Database{}, TenantGenerations: map[string]uint32{}, Claims: map[string]string{},
+		Instances: map[string]Instance{}, Databases: map[string]Database{}, TenantGenerations: map[string]uint32{}, Claims: map[string]string{},
 		CompletedRequests: []string{requestID}}
 }
 
@@ -143,17 +180,29 @@ func (s *Store) Load(ctx context.Context) (*State, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("read registry: %w", err)
 	}
+	var schema struct {
+		Version int `json:"schemaVersion"`
+	}
+	if err := json.Unmarshal(body, &schema); err != nil {
+		return nil, "", fmt.Errorf("registry is unreadable: %w", err)
+	}
+	if schema.Version != schemaVersion {
+		return nil, "", fmt.Errorf("%w: it has %d and needs %d", ErrSchema, schema.Version, schemaVersion)
+	}
 	st := &State{}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(st); err != nil {
 		return nil, "", fmt.Errorf("registry is unreadable: %w", err)
 	}
-	if st.SchemaVersion != schemaVersion || etag == "" {
-		return nil, "", fmt.Errorf("unsupported registry schema %d", st.SchemaVersion)
+	if etag == "" {
+		return nil, "", errors.New("registry has no ETag")
 	}
 	if st.ClusterID != s.ClusterID {
 		return nil, "", fmt.Errorf("registry belongs to cluster %q", st.ClusterID)
+	}
+	if st.Instances == nil {
+		st.Instances = map[string]Instance{}
 	}
 	if st.Databases == nil {
 		st.Databases = map[string]Database{}

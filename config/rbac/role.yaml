@@ -98,9 +98,23 @@ rules:
   - neonclusters/status
   - neondatabases/finalizers
   - neondatabases/status
+  - neoninstances/finalizers
+  - neoninstances/status
   verbs:
   - patch
   - update
+- apiGroups:
+  - neonops.sphr2k.io
+  resources:
+  - neoninstances
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - networking.k8s.io
   resources:
