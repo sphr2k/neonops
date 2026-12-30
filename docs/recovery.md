@@ -82,7 +82,7 @@ Loss of the registry and all independent backups is outside automated recovery. 
 
 ## Moving from an older registry
 
-Releases up to v0.7 ran one PostgreSQL server per database and wrote another registry schema. It is not converted. The data moves through a dump into a new cluster with its own prefix:
+Releases without NeonInstance ran one PostgreSQL server per database and wrote another registry schema. It is not converted. The data moves through a dump into a new cluster with its own prefix:
 
 1. With the old release, schedule a [`backup`](spec.md#branches-point-in-time-recovery-and-dumps) outside the cluster prefix if there is none. Stop writes and wait for a dump that is newer.
 2. Update NeonOps. The old NeonCluster and its databases report `UnsupportedRegistry` and keep running untouched, also their scheduled dumps. Do not restart the old pageserver now, it could not attach its tenants.
