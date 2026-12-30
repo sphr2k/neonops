@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -220,11 +221,15 @@ func (r *DatabaseReconciler) copyDatabase(ctx context.Context, db *api.NeonDatab
 		return fail("the copy failed, see the logs of Job %q", job.Name)
 	}
 	from, err := servingPod(ctx, r.Client, db.Namespace, e.Instance)
-	if err != nil {
+	if state := (*stateError)(nil); err != nil && !errors.As(err, &state) {
+		return err // Kubernetes did not answer, which says nothing about the instance.
+	} else if err != nil {
 		return fail("instance %q stopped during the copy", e.Instance)
 	}
 	to, err := servingPod(ctx, r.Client, db.Namespace, m.To)
-	if err != nil {
+	if state := (*stateError)(nil); err != nil && !errors.As(err, &state) {
+		return err
+	} else if err != nil {
 		return fail("instance %q stopped during the copy", m.To)
 	}
 	if job.Annotations[annotationTarget] != moveTarget(st, from, to) {

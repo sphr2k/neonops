@@ -229,7 +229,7 @@ The username of the owner cannot change, because the tables would stay with the 
 
 ### Deletion
 
-`deletionPolicy: Retain` is the default. It closes the database to all logins and keeps its data. A new NeonDatabase with `adoptExisting: true` opens it again. While it is closed, its names in the instance are free for others.
+`deletionPolicy: Retain` is the default. It closes the database to all logins and keeps its data. A new NeonDatabase with `adoptExisting: true` opens it again. Once it is closed, its names in the instance are free for others. If PostgreSQL cannot be reached, the NeonDatabase goes away anyway and the instance closes the database as soon as it runs.
 
 `Delete` drops the database, its roles and the closed copies that [moves](#moving-a-database) left behind. This cannot be undone. The neighbours keep running. The last database of an `Auto` instance takes the instance along, which removes everything from the pageserver, the safekeeper and object storage. In an instance with other data, the history still contains the database for up to 7 days.
 

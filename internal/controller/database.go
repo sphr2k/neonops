@@ -130,13 +130,14 @@ func (r *DatabaseReconciler) release(ctx context.Context, db *api.NeonDatabase, 
 	}
 	purge := db.Spec.DeletionPolicy == api.DeletionDelete || e.State == registry.Deleting
 	if !purge {
-		if _, err := servingPod(ctx, r.Client, db.Namespace, e.Instance); err == nil { // Otherwise it is closed before the instance serves again.
+		_, stopped := servingPod(ctx, r.Client, db.Namespace, e.Instance)
+		if stopped == nil { // Otherwise the instance closes the database as soon as it can.
 			if err := r.withServer(ctx, db.Namespace, e.Instance, func(pg *server) error { return pg.closeDatabase(ctx, current(e)) }); err != nil {
 				return err
 			}
 		}
 		// Unbinding the name makes a later reuse an explicit decision.
-		return updateDatabase(ctx, store, st.OwnerID, id, func(e *registry.Database) { e.Name = "" })
+		return updateDatabase(ctx, store, st.OwnerID, id, func(e *registry.Database) { e.Name, e.Unclosed = "", stopped != nil })
 	}
 	st, err := store.Update(ctx, st.OwnerID, func(s *registry.State) error { return markDatabaseDeleting(s, id) })
 	if err != nil {
@@ -338,9 +339,10 @@ func (r *DatabaseReconciler) ensureService(ctx context.Context, db *api.NeonData
 
 func updateDatabase(ctx context.Context, store *registry.Store, ownerID, id string, change func(*registry.Database)) error {
 	_, err := store.Update(ctx, ownerID, func(s *registry.State) error {
-		e := s.Databases[id]
-		change(&e)
-		s.Databases[id] = e
+		if e, ok := s.Databases[id]; ok {
+			change(&e)
+			s.Databases[id] = e
+		}
 		return nil
 	})
 	return err
