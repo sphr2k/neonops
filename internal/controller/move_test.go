@@ -149,3 +149,71 @@ func TestDeletingOldCopies(t *testing.T) {
 		t.Error(s.Databases)
 	}
 }
+
+// A copy that is being deleted offers no history. Once it is gone, only its suffix and its time are remembered.
+func TestDeletedCopies(t *testing.T) {
+	past := func(e registry.Database, at string) string {
+		v, _ := time.Parse(time.RFC3339, at)
+		c, _, err := before(e, v)
+		if se := (*stateError)(nil); errors.As(err, &se) {
+			return se.reason + ": " + se.message
+		}
+		return c.Instance + " " + c.Suffix
+	}
+	const gone = "HistoryUnavailable: a previous copy of the database was deleted and nothing is left from that time, create the NeonDatabase again with a time after "
+	s := state()
+	e := moved()
+	e.Old[1].State = registry.Deleting
+	s.Databases["moved"] = e
+	if _, bound := s.Residents("home-19"); !slices.Contains(bound, "moved") {
+		t.Error("the live database needs its instance", bound)
+	}
+	for at, want := range map[string]string{
+		"2026-12-20T12:00:00Z": "home-18 aaaa",
+		"2026-12-21T12:00:00Z": gone + "2026-12-22T01:00:00Z", // Not the older state of home-18.
+		"2026-12-22T00:30:00Z": gone + "2026-12-22T01:00:00Z",
+		"2026-12-22T12:00:00Z": "own cccc",
+		"2026-12-19T00:00:00Z": "HistoryUnavailable: the database exists only since 2026-12-20T00:00:00Z, create the NeonDatabase again with a later time",
+	} {
+		if got := past(e, at); got != want {
+			t.Errorf("%s: got %q, want %q", at, got, want)
+		}
+	}
+
+	// A stopped instance has to run until the copy is dropped, but the copy takes no names from anybody.
+	e.Old[2].State = registry.Deleting
+	if _, bound := s.Residents("own"); !slices.Contains(bound, "moved") {
+		t.Error("nothing keeps the instance running", bound)
+	}
+	if err := nameTaken(s, "new", "own", "moved", "moved"); err != nil {
+		t.Error(err)
+	}
+	s.Vacate("moved", "own")
+	if all, _ := s.Residents("own"); slices.Contains(all, "moved") {
+		t.Error("the instance never stops", all)
+	}
+	e = s.Databases["moved"]
+	if e.Instance != "home-19" || e.Old[1].State != registry.Deleting || e.Old[2].State != registry.Deleted || locate(e, "own") != nil {
+		t.Errorf("%+v", e)
+	}
+	// A recovery may find the database under the suffix that it shares with the last copy, or with an earlier one.
+	if got := current(e).suffixes; !slices.Equal(got, []string{".cccc", ".aaaa", ".cccc", ""}) {
+		t.Error(got)
+	}
+	// The next move must not use a suffix again.
+	db := &api.NeonDatabase{Spec: api.NeonDatabaseSpec{ClusterRef: "home", DatabaseID: "moved", PostgresVersion: 19, InstanceRef: "mine"}}
+	if err := planMove(db, s, identities{suffix: "new"}); err != nil || s.Databases["moved"].Suffix != "new" {
+		t.Error(err, s.Databases["moved"].Suffix)
+	}
+	for i := range e.Old {
+		e.Old[i].State = registry.Deleted
+	}
+	for _, at := range []string{"2026-12-19T00:00:00Z", "2026-12-20T12:00:00Z", "2026-12-22T23:30:00Z"} {
+		if got := past(e, at); got != gone+"2026-12-23T00:00:00Z" {
+			t.Errorf("%s: %q", at, got)
+		}
+	}
+	if got := past(e, "2026-12-24T00:00:00Z"); got != "home-19 cccc" {
+		t.Error(got)
+	}
+}

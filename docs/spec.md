@@ -162,7 +162,23 @@ Applications have to reconnect. The interruption is the time of the copy plus on
 
 **If the copy fails,** the old database opens again and the condition `Ready` is False with the reason `MoveFailed`. `Available` stays True. NeonOps does not try again by itself. Read the logs of the Job, fix the cause and delete the Job to try again, or restore the spec to give up. Restoring the spec also cancels a move that is running.
 
-**The old copy** stays in the old instance, closed to all logins. It is not in the way if the database moves back later. A [`time`](#branches-point-in-time-recovery-and-dumps) before the move is taken from it, with the `postgresVersion` it had then. It is deleted together with the database under `deletionPolicy: Delete`. An `Auto` instance that holds nothing but old copies stops and keeps its data.
+**The old copy** stays in the old instance, closed to all logins. It is not in the way if the database moves back later. A [`time`](#branches-point-in-time-recovery-and-dumps) before the move is taken from it, with the `postgresVersion` it had then. An `Auto` instance that holds nothing but old copies stops and keeps its data.
+
+`keepPreviousCopyFor` says how long it stays:
+
+```yaml
+spec:
+  postgresVersion: 19
+  keepPreviousCopyFor: 7d
+```
+
+- It takes whole days, counted from the moment the move closed the database. The default is `7d`, like the history. `0d` deletes the copy as soon as the database serves in its new instance.
+- It can be changed at any time and also applies to copies that already exist. A deletion that has begun is not taken back.
+- If nothing but such copies is left in an `Auto` instance, the whole instance goes away with everything in object storage. Otherwise only the copy and its roles are dropped, and the neighbours keep running. NeonOps starts a stopped instance for that and stops it again. A `Manual` instance is never removed.
+- **Once the copy is gone, a point in time before the move is no longer available.** It is refused with `HistoryUnavailable`. This cannot be undone.
+- The copy stays while the database is moving or not ready, while [`DataIntact`](#damaged-data) is not True, while a branch still has to start from its instance, and while a branch depends on an instance that would go away with it. The database stays ready.
+- A failed deletion changes nothing in the status. The operator logs the reason and tries again.
+- A database whose NeonDatabase was deleted with `Retain` keeps its old copies until it is adopted.
 
 ### Branches, point-in-time recovery and dumps
 
@@ -188,12 +204,12 @@ spec:
 | `source` | Result |
 | --- | --- |
 | `databaseID` | Branch with every commit acknowledged before its creation. Shares storage with the original, so it takes seconds and no extra space until data diverges. |
-| `databaseID`, `time` | Point-in-time recovery: the same branch, but with the commits up to that moment. History reaches back 7 days, also across an earlier recovery or branch point. |
+| `databaseID`, `time` | Point-in-time recovery: the same branch, but with the commits up to that moment. History reaches back 7 days, also across an earlier recovery or branch point, and across a move while the [old copy](#moving-a-database) exists. |
 | `databaseID`, `dumps` | Import of the newest scheduled dump in the `dumps` location, or of the newest one uploaded up to `time`. Needs no Neon data and works in a new cluster. |
 
 - A source may be a database whose NeonDatabase was deleted, because its data is retained.
 - A branch contains only this database. NeonOps drops its neighbours and their roles from the branch before the Service opens.
-- A `time` before the database was created is refused with `HistoryUnavailable`. While a [move](#moving-a-database) had it closed, its last state before the move counts.
+- A `time` before the database was created is refused with `HistoryUnavailable`, and so is one before a move whose [old copy](#moving-a-database) was deleted. While a [move](#moving-a-database) had it closed, its last state before the move counts.
 - A branch keeps the PostgreSQL database name of its source. Applications read `dbname` from the connection Secret.
 - A branch needs the owner username of its source, because the tables belong to that role. The password may differ.
 - A dump may come from an older PostgreSQL major. Every extension it uses must be one that [the owner can create](#isolation).
@@ -235,7 +251,7 @@ The username of the owner cannot change, because the tables would stay with the 
 
 `deletionPolicy: Retain` is the default. It closes the database to all logins and keeps its data. A new NeonDatabase with `adoptExisting: true` opens it again. Once it is closed, its names in the instance are free for others. If PostgreSQL cannot be reached, the NeonDatabase goes away anyway and the instance closes the database as soon as it runs. A database that never became ready has nothing to keep and is removed.
 
-`Delete` drops the database, its roles and the closed copies that [moves](#moving-a-database) left behind. This cannot be undone. The neighbours keep running. The last database of an `Auto` instance takes the instance along, which removes everything from the pageserver, the safekeeper and object storage. In an instance with other data, the history still contains the database for up to 7 days.
+`Delete` drops the database, its roles and the closed copies that [moves](#moving-a-database) left behind, without waiting for `keepPreviousCopyFor`. This cannot be undone. The neighbours keep running. The last database of an `Auto` instance takes the instance along, which removes everything from the pageserver, the safekeeper and object storage. In an instance with other data, the history still contains the database for up to 7 days.
 
 An `Auto` instance stops after its last NeonDatabase. If it still holds retained data, the data stays, and the instance comes back under its name when the data is adopted. The policy may be changed at any time before the deletion. Deletion waits while a branch still depends on the data. Dumps are never deleted by NeonOps. Expire them with a lifecycle rule of the bucket.
 

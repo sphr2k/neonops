@@ -378,10 +378,21 @@ try:
     assert markers_of("before") == ["shop-1"] and sql("before", "select count(*) from pg_database where not datistemplate") == "2"; k("delete", "neondatabase", "before", "--timeout=180s"); log("  a point in time before the upgrade comes from the old instance")
 
     log("Move to an own instance while the operator dies, and back to the closed copy")
-    client = Client("shop"); apply(shop(memory="384Mi")); wait("copy", lambda: moving("shop", "Copying")); sh("kubectl", "-n", "neonops-system", "delete", "pod", "--all", "--wait=false")
+    brief = lambda **spec: database("brief", deletionPolicy="Delete", **spec); leftover = lambda: sql("inventory", "select string_agg(datname::text || datallowconn::text, ' ') from pg_database where datname like 'brief%'")
+    apply(brief()); wait("brief", lambda: ready("neondatabase", "brief")); assert instance("brief") == shared; sql("brief", "create role by_migration; create table marker(v text); insert into marker values('brief-1')")
+    client = Client("shop"); apply(shop(memory="384Mi"), brief(memory="384Mi")); wait("copy", lambda: moving("shop", "Copying")); sh("kubectl", "-n", "neonops-system", "delete", "pod", "--all", "--wait=false")
     wait("own instance", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop").startswith("shop-pg19-"), status("neondatabase", "shop")), 600); time.sleep(3); log(f"  no commits for {client.stop():.0f}s"); intact(); alone = instance("shop"); assert limits("shop") == ("384Mi", "128MB", "-1")
-    client = Client("shop"); apply(shop()); wait("back", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop") == shared, status("neondatabase", "shop")), 600); time.sleep(3); log(f"  back, no commits for {client.stop():.0f}s"); intact()
+    wait("brief", lambda: (ready("neondatabase", "brief")[0] is True and instance("brief").startswith("brief-pg19-"), status("neondatabase", "brief")), 600); gone, tenant = instance("brief"), status("neondatabase", "brief")["tenantID"]
+    sql("brief", "insert into marker values('brief-2')"); assert re.fullmatch(r"brief\.\w+false", leftover()), leftover(); wait("brief in S3", lambda: objects(f"home/pageserver/tenants/{tenant}/") > 0)
+    client = Client("shop"); apply(shop(), brief(keepPreviousCopyFor="0d")); wait("back", lambda: (ready("neondatabase", "shop")[0] is True and instance("shop") == shared, status("neondatabase", "shop")), 600); time.sleep(3); log(f"  back, no commits for {client.stop():.0f}s"); intact()
     k("wait", f"neoninstance/{alone}", "--for=delete", "--timeout=120s"); assert copies("inventory") == "false" and pods == {d: pod_uid(d) for d in pods}; neighbours_apart("inventory", "shop"); log("  ok, the old copy did not collide")
+
+    log("Delete the previous copies of another database that moved the same way")
+    wait("copies", lambda: (instance("brief") == shared and [c.get("state") for c in registry()["databases"]["brief"]["old"]] == ["Deleted"] * 2, registry()["databases"]["brief"]), 600)
+    assert ready("neondatabase", "brief")[0] and markers_of("brief") == ["brief-1", "brief-2"] and leftover() == "brieftrue" and sql("inventory", "select count(*) from pg_roles where rolname like 'brief.%' or rolname like 'by_migration.%'") == "0"
+    k("wait", f"neoninstance/{gone}", "--for=delete", "--timeout=60s"); assert gone not in registry()["instances"] and not objects(f"home/pageserver/tenants/{tenant}/") and not objects(f"home/safekeeper/{tenant}/")
+    assert copies("inventory") == copies("orders") == "false" and alone in registry()["instances"] and pods == {d: pod_uid(d) for d in pods} and markers_of("notes") == ["notes-1"]; intact()
+    k("delete", "neondatabase", "brief", "--timeout=120s"); log("  ok, its own instance is gone, and in the shared one only its old copy")
 
     log("Load more data than the pageserver volume holds")
     seen, begin = segments(shared), lsn(sql("inventory", "select pg_current_wal_flush_lsn()"))

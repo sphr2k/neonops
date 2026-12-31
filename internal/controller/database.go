@@ -91,6 +91,10 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		announce(r.Recorder, db, before.Phase, state, before.Conditions, db.Status.Conditions)
 	}
+	// The database serves where it belongs, and no move is in progress. If its data is damaged, a copy may be the last good state.
+	if err == nil && db.DeletionTimestamp == nil && meta.IsStatusConditionTrue(db.Status.Conditions, api.DataIntact) {
+		r.deleteCopies(ctx, db)
+	}
 	return ctrl.Result{RequeueAfter: next}, nil
 }
 
@@ -146,7 +150,7 @@ func (r *DatabaseReconciler) release(ctx context.Context, db *api.NeonDatabase, 
 	}
 	var pending error
 	for _, name := range st.Databases[id].Instances() {
-		err := r.drop(ctx, db, cl, st, name)
+		err := r.drop(ctx, db, cl, st, name, locate(st.Databases[id], name))
 		if err == nil {
 			_, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error { s.Vacate(id, name); return nil })
 		}
@@ -157,8 +161,8 @@ func (r *DatabaseReconciler) release(ctx context.Context, db *api.NeonDatabase, 
 	return pending
 }
 
-// drop removes the database and all copies of it from an instance, or waits until the whole instance is gone.
-func (r *DatabaseReconciler) drop(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, st *registry.State, name string) error {
+// drop removes databases from an instance, or waits until the whole instance is gone.
+func (r *DatabaseReconciler) drop(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, st *registry.State, name string, what []located) error {
 	i := st.Instances[name]
 	ni, err := r.ensureInstance(ctx, db, cl, name, i)
 	if err != nil {
@@ -168,7 +172,7 @@ func (r *DatabaseReconciler) drop(ctx context.Context, db *api.NeonDatabase, cl 
 		return progressing("DeletingData", "instance %q is being deleted: %s", name, ni.Status.Message)
 	}
 	return r.withServer(ctx, db.Namespace, name, func(pg *server) error {
-		for _, d := range locate(st.Databases[db.Spec.DatabaseID], name) {
+		for _, d := range what {
 			if err := pg.dropDatabase(ctx, d); err != nil {
 				return err
 			}

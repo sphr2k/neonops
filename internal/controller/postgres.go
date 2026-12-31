@@ -181,7 +181,7 @@ func locate(e registry.Database, instance string) []located {
 		out = append(out, closed(e, e.Suffix))
 	}
 	for _, c := range e.Old {
-		if c.Instance == instance {
+		if c.In(instance) {
 			out = append(out, closed(e, c.Suffix))
 		}
 	}

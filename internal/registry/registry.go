@@ -43,6 +43,8 @@ const (
 	Created Lifecycle = "Created"
 	// Deleting: the data is being removed for good.
 	Deleting Lifecycle = "Deleting"
+	// Deleted is only for copies. The data is gone, but the time and the suffix still explain the past.
+	Deleted Lifecycle = "Deleted"
 )
 
 // Source is where the timeline of a branch starts.
@@ -103,7 +105,12 @@ type Copy struct {
 	Suffix   string `json:"suffix"`
 	Since    string `json:"since"`
 	Until    string `json:"until"`
+	// State is empty until the copy is to be deleted.
+	State Lifecycle `json:"state,omitempty"`
 }
+
+// In says whether the copy has data in an instance.
+func (c Copy) In(instance string) bool { return c.Instance == instance && c.State != Deleted }
 
 // MoveState is how far a move got.
 type MoveState string
@@ -151,16 +158,25 @@ func (s *State) Dependents(instance string) []string {
 	return out
 }
 
+// Uses says whether the database belongs to an instance or moves there. A closed copy does not count.
+func (d Database) Uses(instance string) bool {
+	return d.Instance == instance || d.Move != nil && d.Move.To == instance
+}
+
+// Leaves says whether everything that the database has in an instance is being deleted.
+func (d Database) Leaves(instance string) bool {
+	return d.State == Deleting || !d.Uses(instance) && !slices.ContainsFunc(d.Old, func(c Copy) bool { return c.In(instance) && c.State != Deleting })
+}
+
 // Residents returns the databases with data in an instance, and which of them need it running. A closed copy
 // needs that only to be deleted.
 func (s *State) Residents(instance string) (all, bound []string) {
 	for id, d := range s.Databases {
-		here := d.Instance == instance || d.Move != nil && d.Move.To == instance
-		if !here && !slices.ContainsFunc(d.Old, func(c Copy) bool { return c.Instance == instance }) {
+		if !slices.Contains(d.Instances(), instance) {
 			continue
 		}
 		all = append(all, id)
-		if d.Name != "" && (here || d.State == Deleting) {
+		if d.Name != "" && (d.Uses(instance) || d.State == Deleting || slices.ContainsFunc(d.Old, func(c Copy) bool { return c.In(instance) && c.State == Deleting })) {
 			bound = append(bound, id)
 		}
 	}
@@ -175,7 +191,11 @@ func (s *State) Vacate(id, instance string) {
 	if !ok {
 		return
 	}
-	d.Old = slices.DeleteFunc(d.Old, func(c Copy) bool { return c.Instance == instance })
+	for n, c := range d.Old {
+		if c.In(instance) {
+			d.Old[n].State = Deleted
+		}
+	}
 	if d.Move != nil && d.Move.To == instance {
 		d.Move = nil
 	}
@@ -201,7 +221,9 @@ func (d Database) Instances() []string {
 		add(d.Move.To)
 	}
 	for _, c := range d.Old {
-		add(c.Instance)
+		if c.State != Deleted {
+			add(c.Instance)
+		}
 	}
 	return out
 }

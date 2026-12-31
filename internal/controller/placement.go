@@ -123,18 +123,28 @@ func newDatabase(db *api.NeonDatabase, st *registry.State, ids identities, owner
 // move had the database closed, its last state counts.
 func before(src registry.Database, at time.Time) (registry.Copy, string, error) {
 	copies := append(slices.Clone(src.Old), registry.Copy{Instance: src.Instance, Suffix: src.Suffix, Since: src.Since})
+	var first string // The earliest time that is still there.
 	for _, c := range slices.Backward(copies) {
 		since, err := time.Parse(time.RFC3339, c.Since)
 		if err != nil {
 			return c, "", err
 		}
+		if c.State == "" {
+			first = c.Since
+		}
 		if at.Before(since) {
 			continue
+		}
+		if c.State != "" {
+			break
 		}
 		if until, err := time.Parse(time.RFC3339, c.Until); err == nil && at.After(until) {
 			at = until
 		}
 		return c, at.UTC().Format(time.RFC3339Nano), nil
+	}
+	if first != copies[0].Since {
+		return registry.Copy{}, "", blocked("HistoryUnavailable", "a previous copy of the database was deleted and nothing is left from that time, create the NeonDatabase again with a time after %s", first)
 	}
 	return registry.Copy{}, "", blocked("HistoryUnavailable", "the database exists only since %s, create the NeonDatabase again with a later time", copies[0].Since)
 }
@@ -173,12 +183,12 @@ func (r *DatabaseReconciler) bind(ctx context.Context, db *api.NeonDatabase, sto
 }
 
 // nameTaken refuses names of another database in the instance. PostgreSQL shares roles between databases.
-// Retained databases do not use theirs once they are closed.
+// Retained databases do not use theirs once they are closed, and neither do old copies.
 func nameTaken(s *registry.State, id, instance, name, owner string) error {
-	all, bound := s.Residents(instance)
+	all, _ := s.Residents(instance)
 	for _, other := range all {
 		switch d := s.Databases[other]; {
-		case other == id || (!d.Unclosed || d.Instance != instance) && !slices.Contains(bound, other):
+		case other == id || (!d.Unclosed || d.Instance != instance) && (d.Name == "" || !d.Uses(instance)):
 		case d.PostgresName == name:
 			return blocked("NameConflict", "databaseID %q in instance %q already has a PostgreSQL database %q", other, instance, name)
 		case d.Owner == owner:
