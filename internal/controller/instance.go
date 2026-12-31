@@ -326,9 +326,15 @@ func (r *InstanceReconciler) tidy(ctx context.Context, ni *api.NeonInstance, pod
 		switch {
 		case e.Instance != ni.Name:
 			for _, c := range e.Old {
-				if c.Instance == ni.Name {
-					left = append(left, located{e.PostgresName, e.Owner, []string{"." + c.Suffix, ""}})
+				if !c.In(ni.Name) {
+					continue
 				}
+				d := closed(e, c.Suffix)
+				// A loss may have taken the closing. If the copy is already dropped, the usual name may belong to somebody else.
+				if nameTaken(st, id, ni.Name, e.PostgresName, e.Owner) == nil {
+					d.suffixes = append(d.suffixes, "")
+				}
+				left = append(left, d)
 			}
 		case e.Name == "":
 			left = append(left, current(e))

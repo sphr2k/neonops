@@ -28,7 +28,7 @@ Reserve disjoint prefixes under the cluster root for `control/v1/`, `pageserver/
 | since | Per database, when it first opened. A past state before that is refused, because the history of the instance does not contain it. |
 | suffix | Per database, what its name and those of its roles end with while it is closed |
 | unclosed | Set if the NeonDatabase was deleted while PostgreSQL could not be reached. The names of the database stay taken until the instance has closed it. |
-| old | Per database, the closed copies of earlier moves: instance, suffix and the time they served |
+| old | Per database, the closed copies of earlier moves: instance, suffix, the time they served and whether they are being deleted. The entry of a deleted copy stays, because it explains which past states are gone. |
 | move | Per database, the target instance and how far the move got. Recorded before the database closes. |
 | claims | PVC UID per storage component in the current epoch |
 | tenantGenerations | Last reserved generation per tenant, including pending attachments |
@@ -100,6 +100,7 @@ The registry says what a [move](spec.md#moving-a-database) does next. The databa
 | After the copy, before it is in object storage | The operator goes on waiting, then switches. |
 | Whole cluster lost before the switch | The old database opens after the recovery. The move starts again from the beginning. |
 | After the switch | The new instance has everything, because the switch waited for object storage. |
+| While the old copy is deleted | The database serves. The registry recorded the deletion first, and it goes on. |
 
 ## Moving from an older registry
 

@@ -5,7 +5,11 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
+
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	api "github.com/sphr2k/neonops/api/v1alpha1"
 	"github.com/sphr2k/neonops/internal/neon"
@@ -70,7 +74,130 @@ func (r *InstanceReconciler) purge(ctx context.Context, name string, cl *api.Neo
 		}
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	for id, d := range st.Databases {
+		for _, c := range d.Old {
+			if c.In(name) {
+				logDeletedCopy(ctx, id, name)
+			}
+		}
+	}
+	return nil
+}
+
+// deleteCopies removes the copies that moves left behind once their time is over. The database already serves, so a
+// failure is only logged and the next round goes on.
+func (r *DatabaseReconciler) deleteCopies(ctx context.Context, db *api.NeonDatabase) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	cl, store, st, err := r.Config.open(ctx, r.Client, db.Namespace, db.Spec.ClusterRef)
+	if err == nil && slices.ContainsFunc(st.Databases[db.Spec.DatabaseID].Old, func(c registry.Copy) bool { return c.State != registry.Deleted }) {
+		err = r.deleteExpired(ctx, db, cl, store, st)
+	}
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Info("a previous copy is not deleted yet, trying again later", "reason", err.Error())
+	}
+}
+
+func (r *DatabaseReconciler) deleteExpired(ctx context.Context, db *api.NeonDatabase, cl *api.NeonCluster, store *registry.Store, st *registry.State) error {
+	keep, err := keepFor(db.Spec.KeepPreviousCopyFor)
+	if err != nil {
+		return err
+	}
+	id := db.Spec.DatabaseID
+	if st, err = store.Update(ctx, st.OwnerID, func(s *registry.State) error { expireCopies(s, id, db.Name, keep, time.Now()); return nil }); err != nil {
+		return err
+	}
+	var pending error
+	for _, c := range st.Databases[id].Old {
+		if c.State != registry.Deleting {
+			continue
+		}
+		// Only this copy. The database itself or another copy of it may be in the same instance.
+		err := r.drop(ctx, db, cl, st, c.Instance, []located{closed(st.Databases[id], c.Suffix)})
+		if err == nil {
+			err = updateDatabase(ctx, store, st.OwnerID, id, func(e *registry.Database) {
+				for n, o := range e.Old {
+					if o.Instance == c.Instance && o.Suffix == c.Suffix {
+						e.Old[n].State = registry.Deleted
+					}
+				}
+			})
+		}
+		if err != nil {
+			pending = errors.Join(pending, err)
+			continue
+		}
+		logDeletedCopy(ctx, id, c.Instance)
+	}
+	return pending
+}
+
+func logDeletedCopy(ctx context.Context, id, instance string) {
+	ctrl.LoggerFrom(ctx).Info("deleted a previous copy", "databaseID", id, "instance", instance)
+}
+
+// keepFor reads whole days, such as 7d.
+func keepFor(days string) (time.Duration, error) {
+	n, err := strconv.ParseUint(strings.TrimSuffix(days, "d"), 10, 16)
+	if err != nil {
+		return 0, blocked("InvalidDuration", "keepPreviousCopyFor %q is not a number of days", days)
+	}
+	return time.Duration(n) * 24 * time.Hour, nil
+}
+
+// expireCopies decides which copies of a database go away now. An instance of NeonOps goes with them if nothing else
+// is in it. What was decided once is not taken back.
+func expireCopies(s *registry.State, id, bound string, keep time.Duration, now time.Time) {
+	e := s.Databases[id]
+	if e.State != registry.Created || e.Name != bound || e.Move != nil {
+		return
+	}
+	for _, name := range e.Instances() {
+		if s.Instances[name].State != registry.Created {
+			continue
+		}
+		before := slices.Clone(e.Old)
+		for n, c := range e.Old {
+			until, err := time.Parse(time.RFC3339, c.Until)
+			if err == nil && c.In(name) && !now.Before(until.Add(keep)) {
+				e.Old[n].State = registry.Deleting
+			}
+		}
+		var wait bool
+		if s.Instances[name].Manual || staying(s, name) != "" {
+			// A branch that exists has its own history. One that is about to start may still need this copy.
+			wait = branchingOff(s, name) != ""
+		} else {
+			wait = markDeleting(s, name) != nil
+		}
+		if wait {
+			copy(e.Old, before)
+		}
+	}
+}
+
+// branchingOff returns an instance that is about to start from the given one, or "".
+func branchingOff(s *registry.State, instance string) string {
+	for name, i := range s.Instances {
+		if i.Source != nil && i.Source.Instance == instance && i.Source.TimelineID == "" {
+			return name
+		}
+	}
+	return ""
+}
+
+// staying returns a databaseID that still needs its data in an instance, or "".
+func staying(s *registry.State, name string) string {
+	all, _ := s.Residents(name)
+	for _, id := range all {
+		if !s.Databases[id].Leaves(name) {
+			return id
+		}
+	}
+	return ""
 }
 
 // markDatabaseDeleting decides that a database goes away, with the copies that moves left behind. The last one in an
@@ -91,11 +218,8 @@ func markDatabaseDeleting(s *registry.State, id string) error {
 
 // markDeleting decides that an instance and everything in it goes away. It refuses while anything else needs the data.
 func markDeleting(s *registry.State, name string) error {
-	all, _ := s.Residents(name)
-	for _, id := range all {
-		if s.Databases[id].State != registry.Deleting {
-			return blocked("DatabasesExist", "databaseID %q still has data in instance %q", id, name)
-		}
+	if id := staying(s, name); id != "" {
+		return blocked("DatabasesExist", "databaseID %q still has data in instance %q", id, name)
 	}
 	if d := s.Dependents(name); len(d) > 0 {
 		return blocked("HasBranches", "deletion waits for the branches %s", strings.Join(d, ", "))

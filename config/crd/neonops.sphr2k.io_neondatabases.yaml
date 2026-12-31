@@ -156,6 +156,14 @@ spec:
                   Changing it moves the database.
                 minLength: 1
                 type: string
+              keepPreviousCopyFor:
+                default: 7d
+                description: |-
+                  KeepPreviousCopyFor is how many days the copy in the previous instance stays after a move, such as 7d. A time
+                  before the move can be restored only from this copy. With 0d it goes as soon as the database serves again.
+                  It also applies to copies that already exist.
+                pattern: ^[0-9]{1,4}d$
+                type: string
               memory:
                 anyOf:
                 - type: integer

@@ -39,10 +39,8 @@ func planMove(db *api.NeonDatabase, s *registry.State, ids identities) error {
 	if db.Spec.PostgresVersion < from.PostgresVersion {
 		return blocked("DowngradeUnsupported", "the data is in PostgreSQL %d, which cannot go back to %d; restore postgresVersion", from.PostgresVersion, db.Spec.PostgresVersion)
 	}
-	for name, i := range s.Instances {
-		if i.Source != nil && i.Source.Instance == e.Instance && i.Source.TimelineID == "" {
-			return progressing("Moving", "waiting until instance %q has branched off", name)
-		}
+	if name := branchingOff(s, e.Instance); name != "" {
+		return progressing("Moving", "waiting until instance %q has branched off", name)
 	}
 	to, err := place(db, s, ids)
 	if err != nil {

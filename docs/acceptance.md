@@ -51,6 +51,7 @@ The implementation must behave this way because each case can destroy data. Thes
 | Refused move | Downgrade, taken name, missing extension and unknown instance are refused while the database serves. |
 | Interrupted move | It completes after a restart of the operator and after a total loss during the copy. |
 | Move back | It does not collide with the closed copy. A point in time before the move comes from the old instance. |
+| Previous copy | With `0d`, an `Auto` instance that holds only the old copy disappears with its objects. In an instance with other data only the copy is dropped, also next to the live database that moved back. The neighbours, their old copies and the database keep their data. |
 | Neighbours of a branch | They and their roles are gone from the branch before its Service opens. |
 | Users | ReadOnly and ReadWrite can do what the [specification](spec.md#users) says, also on later tables. Changes need no restart. A broken user leaves the database `Ready`. |
 | Users of a branch | The logins of the source are refused unless the branch declares them. |

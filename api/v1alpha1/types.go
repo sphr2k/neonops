@@ -320,6 +320,12 @@ type NeonDatabaseSpec struct {
 	// Source starts a new databaseID as a branch, a past state or an imported dump of another one.
 	Source *Source `json:"source,omitempty"`
 	Backup *Backup `json:"backup,omitempty"`
+	// KeepPreviousCopyFor is how many days the copy in the previous instance stays after a move, such as 7d. A time
+	// before the move can be restored only from this copy. With 0d it goes as soon as the database serves again.
+	// It also applies to copies that already exist.
+	// +kubebuilder:validation:Pattern=`^[0-9]{1,4}d$`
+	// +kubebuilder:default="7d"
+	KeepPreviousCopyFor string `json:"keepPreviousCopyFor,omitempty"`
 	// DeletionPolicy decides whether deleting this resource also deletes the data. Delete cannot be undone.
 	// +kubebuilder:validation:Enum=Retain;Delete
 	// +kubebuilder:default=Retain
