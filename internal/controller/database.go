@@ -91,8 +91,9 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		announce(r.Recorder, db, before.Phase, state, before.Conditions, db.Status.Conditions)
 	}
-	if err == nil && db.DeletionTimestamp == nil {
-		r.deleteCopies(ctx, db) // The database serves where it belongs, and no move is in progress.
+	// The database serves where it belongs, and no move is in progress. If its data is damaged, a copy may be the last good state.
+	if err == nil && db.DeletionTimestamp == nil && meta.IsStatusConditionTrue(db.Status.Conditions, api.DataIntact) {
+		r.deleteCopies(ctx, db)
 	}
 	return ctrl.Result{RequeueAfter: next}, nil
 }

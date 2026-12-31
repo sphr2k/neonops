@@ -176,7 +176,7 @@ spec:
 - It can be changed at any time and also applies to copies that already exist. A deletion that has begun is not taken back.
 - If nothing but such copies is left in an `Auto` instance, the whole instance goes away with everything in object storage. Otherwise only the copy and its roles are dropped, and the neighbours keep running. NeonOps starts a stopped instance for that and stops it again. A `Manual` instance is never removed.
 - **Once the copy is gone, a point in time before the move is no longer available.** It is refused with `HistoryUnavailable`. This cannot be undone.
-- The copy stays while the database is moving or not ready, while a branch still has to start from its instance, and while a branch depends on an instance that would go away with it. The database stays ready.
+- The copy stays while the database is moving or not ready, while [`DataIntact`](#damaged-data) is not True, while a branch still has to start from its instance, and while a branch depends on an instance that would go away with it. The database stays ready.
 - A failed deletion changes nothing in the status. The operator logs the reason and tries again.
 - A database whose NeonDatabase was deleted with `Retain` keeps its old copies until it is adopted.
 
