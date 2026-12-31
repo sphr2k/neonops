@@ -249,6 +249,14 @@ try:
     assert claims == k("get", "pvc", "-o", "jsonpath={.items[*].metadata.uid}")
     assert ids == {d: get("neondatabase", d)["status"]["timelineID"] for d in ids} and get("neoncluster", "home")["status"]["epoch"] == 1
 
+    log("Crash of a PostgreSQL process")
+    for d in ids:
+        starts = lambda: get("pod", compute(d))["status"]["containerStatuses"][0]["restartCount"]
+        before = starts(); sql(d, "create table crash as select generate_series(1, 100000) i")
+        k("exec", compute(d), "--", "sh", "-c", "kill -SEGV $(grep -la 'WAL propose[r]' /proc/[0-9]*/cmdline | cut -d/ -f3)")
+        wait(f"new container of {d}", lambda: starts() == before + 1, 60); wait(d, lambda: ready("neondatabase", d)); wait(d, lambda: sql(d, "select count(*) from crash") == "100000", 60); sql(d, "drop table crash")
+    log("  ok, it came back with its data")
+
     log("Users")
     pod = pod_uid("inventory")
     apply(secret("reader", password="reader-1"), database("inventory", users=[READER, WRITER])); wait("users", lambda: users_ready("inventory"))
