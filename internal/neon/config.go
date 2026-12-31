@@ -134,6 +134,9 @@ func (c Compute) Config() ([]byte, error) {
 	settings := []setting{
 		{"fsync", "on", "bool"},
 		{"synchronous_commit", "on", "enum"},
+		// After a crash PostgreSQL must exit, so that the container starts again from the pageserver.
+		// It cannot recover from its local WAL and would crash forever.
+		{"restart_after_crash", "off", "bool"},
 		{"port", fmt.Sprint(ComputePort), "integer"},
 		{"wal_level", "logical", "enum"},
 		{"listen_addresses", "0.0.0.0", "string"},
